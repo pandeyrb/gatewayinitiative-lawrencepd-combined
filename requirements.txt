@@ -1,0 +1,13 @@
+streamlit==1.50.0
+pandas==2.2.3
+numpy
+folium
+streamlit_folium
+geopandas
+shapely
+duckdb
+plotly==6.3.0
+python-dotenv==1.1.1
+google-cloud-aiplatform==1.148.1
+google-auth==2.49.2
+google-generativeai==0.8.5

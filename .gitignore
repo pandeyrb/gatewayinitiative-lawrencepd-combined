@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.secrets/
+chroma_db/
+*.parquet
+*.json
+*.duckdb
+*.duckdb.wal
+config.json
+
+# Data CSVs are gitignored by default, except the ones the app ships with
+*.csv
+!checkpoint15_misdemeanor_warrant.csv
+!checkpoint16_no_charges.csv
+!liquor_retail_geocoded.csv
+!school_geocoded.csv
+!places_of_worship_geocoded.csv
+!nonprofits_geocoded.csv
+!unique_charges_standardized.csv
