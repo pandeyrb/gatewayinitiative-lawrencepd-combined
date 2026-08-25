@@ -257,7 +257,13 @@ POI_STYLE_MAP = {
 
 SCHOOL_ICON_URL = "https://cdn-icons-png.flaticon.com/512/3135/3135810.png"
 WORSHIP_ICON_URL = "https://cdn-icons-png.flaticon.com/512/4258/4258470.png"
-NONPROFIT_ICON_URL = "https://cdn-icons-png.flaticon.com/512/1946/1946429.png"
+NONPROFIT_ICON_URL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "icons", "nonprofit.png"
+)
+LAWRENCE_PD_ICON_URL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "icons", "lawrence_pd.png"
+)
+LAWRENCE_PD_LOCATION = [42.7081609, -71.1651798]  # 90 Lowell St, Lawrence, MA 01840
 
 POI_TYPES_LIST = [
     "Bar or Lounge",
@@ -598,60 +604,6 @@ def _compute_kpi_stats(filtered_data, selected_years, selected_incidents, seriou
         stats["conditional"] = ("Serious Incidents", f"{pct:.0f}%")
 
     return stats
-
-
-# --- Hotspot calculation ---
-
-
-@st.cache_data
-def calculate_hotspots_duckdb(
-    selected_years, selected_incidents, serious_crime_filter, hotspot_percentile
-):
-    """Single SQL query: bin → group → percentile filter."""
-    conn = get_db_connection()
-    where = _build_where_clause(
-        selected_years, selected_incidents, serious_crime_filter
-    )
-    query = f"""
-        WITH binned AS (
-            SELECT ROUND(latitude, 3) AS lat_bin,
-                   ROUND(longitude, 3) AS lon_bin
-            FROM incidents
-            WHERE {where}
-        ),
-        counts AS (
-            SELECT lat_bin, lon_bin, COUNT(*) AS count
-            FROM binned
-            GROUP BY lat_bin, lon_bin
-        ),
-        cutoff AS (
-            SELECT PERCENTILE_CONT({hotspot_percentile / 100})
-                   WITHIN GROUP (ORDER BY count) AS val
-            FROM counts
-        )
-        SELECT c.lat_bin, c.lon_bin, c.count
-        FROM counts c, cutoff
-        WHERE c.count >= cutoff.val
-        ORDER BY c.count DESC
-    """
-    rows = conn.execute(query).fetchall()
-    return [[r[0], r[1], r[2]] for r in rows]
-
-
-@st.cache_data
-def calculate_hotspots_pandas(lat_series, lon_series, hotspot_percentile):
-    """Fallback: pandas groupby hotspot calculation."""
-    lat_bin = lat_series.round(3)
-    lon_bin = lon_series.round(3)
-    counts = (
-        pd.DataFrame({"lat_bin": lat_bin, "lon_bin": lon_bin})
-        .groupby(["lat_bin", "lon_bin"])
-        .size()
-        .reset_index(name="count")
-    )
-    cutoff = counts["count"].quantile(hotspot_percentile / 100)
-    top_points = counts[counts["count"] >= cutoff]
-    return top_points[["lat_bin", "lon_bin", "count"]].values.tolist()
 
 
 # --- Choropleth helper (unchanged, always from GeoJSON) ---
@@ -1018,7 +970,7 @@ if "last_active_tab" not in st.session_state:
 
 selection = st.segmented_control(
     "Navigation",
-    ["Explore the Map", "Data Trends", "Ask the Data", "About"],
+    ["Explore the Map", "Ask the Data", "Data Trends", "About"],
     key="nav_tab",
     label_visibility="collapsed",
 )
@@ -1070,7 +1022,7 @@ and the impact of policy changes.</p>
             """
 <div class="info-card">
 <h4>Explore the Map</h4>
-<p>Interactive maps with heatmaps, hotspot analysis, and points of interest
+<p>Interactive maps with heatmaps and points of interest
 show <em>where</em> incidents concentrate.</p>
 </div>""",
             unsafe_allow_html=True,
@@ -1469,6 +1421,14 @@ elif active_tab == "Explore the Map":
                 help="Replace cluster markers with a continuous heatmap.",
             )
 
+            with st.expander("Points of Interest", expanded=False):
+                selected_poi_types = st.multiselect(
+                    "Choose points of interest",
+                    POI_TYPES_LIST,
+                    default=[],
+                    help="Show nearby bars, schools, places of worship, etc.",
+                )
+
             with st.expander("Neighborhood Data", expanded=False):
                 secondary_choice = st.selectbox(
                     "Choose a layer",
@@ -1510,37 +1470,6 @@ elif active_tab == "Explore the Map":
                 median_age_choro_df = build_choropleth_df(
                     median_age_geojson, "MedianAge"
                 )
-
-            with st.expander("Hotspot Analysis", expanded=False):
-                hotspot_enabled = st.toggle(
-                    "Show Hotspot Areas",
-                    value=False,
-                    help="Highlight areas with the highest incident density.",
-                )
-                hotspot_percentile = st.slider(
-                    "Percentile Threshold",
-                    70,
-                    95,
-                    90,
-                    step=5,
-                    help="Show only grid cells above this percentile in incident count.",
-                )
-                grid_size_m = st.selectbox(
-                    "Grid Cell Size", ["250m", "500m", "1km"], index=1
-                )
-                hotspot_only = st.checkbox("Hide individual incidents", value=True)
-
-            with st.expander("Points of Interest", expanded=False):
-                show_poi = st.toggle(
-                    "Show POIs",
-                    value=False,
-                    help="Show nearby bars, schools, places of worship, etc.",
-                )
-                selected_poi_types = []
-                if show_poi:
-                    selected_poi_types = st.multiselect(
-                        "POI Types", POI_TYPES_LIST, default=["Non-Profits"]
-                    )
 
         # -----------------------------
         # FILTER DATA
@@ -1615,38 +1544,26 @@ elif active_tab == "Explore the Map":
                     },
                 ).add_to(m)
 
-                # Hotspots
-                if hotspot_enabled and not filtered_data.empty:
-                    if use_db:
-                        heat_data = calculate_hotspots_duckdb(
-                            tuple(selected_year),
-                            tuple(selected_incidents),
-                            serious_crime_filter,
-                            hotspot_percentile,
-                        )
-                    else:
-                        heat_data = calculate_hotspots_pandas(
-                            filtered_data["latitude"],
-                            filtered_data["longitude"],
-                            hotspot_percentile,
-                        )
-
-                    heat_layer = folium.FeatureGroup(name="Hotspot Heatmap")
-                    HeatMap(
-                        heat_data,
-                        radius=18,
-                        blur=12,
-                        min_opacity=0.35,
-                        max_zoom=13,
-                        gradient={
-                            0.2: "#FFF3B0",
-                            0.4: "#FFD166",
-                            0.6: "#FAA307",
-                            0.8: "#E85D04",
-                            1.0: "#9D0208",
-                        },
-                    ).add_to(heat_layer)
-                    heat_layer.add_to(m)
+                # Lawrence Police Department HQ — always shown. Incidents are
+                # geocoded to where they're reported/booked, so a chunk of the
+                # densest-looking cluster on the map is really "reported at
+                # the station" rather than "occurred here" — this marker
+                # flags that context regardless of which filters are active.
+                folium.Marker(
+                    LAWRENCE_PD_LOCATION,
+                    tooltip="Lawrence Police Department (90 Lowell St)",
+                    popup=folium.Popup(
+                        "<b>Lawrence Police Department</b><br>90 Lowell St, "
+                        "Lawrence, MA 01840<br><br>Some incidents are geocoded "
+                        "to the station address (where they were reported or "
+                        "booked) rather than where they occurred, which can "
+                        "inflate the incident count shown here.",
+                        min_width=260,
+                        max_width=320,
+                    ),
+                    icon=folium.CustomIcon(LAWRENCE_PD_ICON_URL, icon_size=(42, 42)),
+                    zIndexOffset=1000,
+                ).add_to(m)
 
                 # Socioeconomic layers
                 if poverty_layer_enabled:
@@ -1710,7 +1627,7 @@ elif active_tab == "Explore the Map":
                     m.get_root().html.add_child(folium.Element(MEDIAN_AGE_LEGEND_HTML))
 
                 # Points of Interest
-                if show_poi and selected_poi_types:
+                if selected_poi_types:
                     poi_group = folium.FeatureGroup(name="Points of Interest")
                     for poi_type in selected_poi_types:
                         if poi_type == "Schools":
