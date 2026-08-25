@@ -1,8 +1,0 @@
-#!/bin/sh
-'''exec' "/Users/pandeyrb/Documents/Gateway Iniative Projects/ArcGIS Hub/Police Incident Dashboard/gatewayinitiative-lawrencepd-combined/.venv/bin/python3" "$0" "$@"
-' '''
-import sys
-from pyproj.__main__ import main
-if __name__ == '__main__':
-    sys.argv[0] = sys.argv[0].removesuffix('.exe')
-    sys.exit(main())
