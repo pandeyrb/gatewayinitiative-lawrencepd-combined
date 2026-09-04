@@ -572,7 +572,9 @@ def _calendar_days_in_years(selected_years):
     return total_days
 
 
-def _compute_kpi_stats(filtered_data, selected_years, selected_incidents, serious_crime_filter):
+def _compute_kpi_stats(
+    filtered_data, selected_years, selected_incidents, serious_crime_filter
+):
     """Derive KPI tile values from the already-filtered incident data.
 
     Only includes numbers that are genuine outputs of the query — not a
@@ -739,7 +741,11 @@ def _render_ask_data_summary(ctx: dict) -> None:
     """Render the structured context dict as Plotly charts and metrics."""
 
     # Top stats row — 3 columns when date range is present, 2 otherwise
-    total_label = "Matching incidents" if ctx.get("count_unit") == "incident" else "Matching records"
+    total_label = (
+        "Matching incidents"
+        if ctx.get("count_unit") == "incident"
+        else "Matching records"
+    )
     if "date_range" in ctx:
         c1, c2, c3 = st.columns(3)
         c1.metric(total_label, f"{ctx['total']:,}")
@@ -986,7 +992,6 @@ else:
 # TAB 1 — ABOUT THE PROJECT
 # =============================================================
 if active_tab == "About":
-
     # Hero section — plain text, not boxed: this is flowing prose, not a
     # set of parallel/scannable items, so it doesn't need card chrome (the
     # three feature cards below it are, and stay boxed).
@@ -1123,7 +1128,6 @@ Serious crimes highlight higher-harm and higher-risk events:
 # TAB 2 — DATA TRENDS
 # =============================================================
 elif active_tab == "Data Trends":
-
     # No sidebar for this tab (PREVIEW: Option A) — the Tableau embeds carry
     # their own filters, so there's nothing else here for a sidebar to hold.
     viz_choice = st.selectbox(
@@ -1237,7 +1241,6 @@ elif active_tab == "Data Trends":
 # TAB 3 — ASK THE DATA
 # =============================================================
 elif active_tab == "Ask the Data":
-
     if "ask_query_input" not in st.session_state:
         st.session_state["ask_query_input"] = ""
     if "ask_last_result" not in st.session_state:
@@ -1330,7 +1333,9 @@ elif active_tab == "Ask the Data":
                 st.warning(w)
             st.markdown(f"**Q: {cached['query']}**")
             st.markdown(cached["answer"])
-            st.caption(f"Based on {cached['metadata']['record_count']:,} matching records.")
+            st.caption(
+                f"Based on {cached['metadata']['record_count']:,} matching records."
+            )
 
         metadata = cached["metadata"]
         ctx = metadata.get("data_summary", {})
@@ -1363,7 +1368,6 @@ elif active_tab == "Ask the Data":
 # TAB 4 — SPATIAL INSIGHTS
 # =============================================================
 elif active_tab == "Explore the Map":
-
     # Detect whether DuckDB is available
     use_db = _use_duckdb()
 
@@ -1492,7 +1496,9 @@ elif active_tab == "Explore the Map":
         # Filter selections are shown once, in plain language, as a caption —
         # the tiles below only carry numbers derived from the results.
         st.caption(
-            _format_filter_caption(selected_year, selected_incidents, serious_crime_filter)
+            _format_filter_caption(
+                selected_year, selected_incidents, serious_crime_filter
+            )
         )
 
         kpi_stats = _compute_kpi_stats(
@@ -1528,7 +1534,7 @@ elif active_tab == "Explore the Map":
                     location=[42.70, -71.155],
                     zoom_start=14,
                     control_scale=True,
-                    tiles="CartoDB positron",
+                    tiles="OpenStreetMap",
                 )
 
                 m.get_root().html.add_child(folium.Element(MAP_PADDING_CSS))
