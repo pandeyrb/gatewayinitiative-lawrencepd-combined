@@ -1257,7 +1257,7 @@ elif active_tab == "Ask the Data":
     if "ask_last_result" not in st.session_state:
         st.session_state["ask_last_result"] = None
 
-    st.subheader("Grounded Public Safety Assistant")
+    st.subheader("Ask AI Assistant")
     st.markdown(
         "Ask plain-English questions about incidents, arrests, locations, or trends."
     )
