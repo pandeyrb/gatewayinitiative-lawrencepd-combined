@@ -911,19 +911,19 @@ section[data-testid="stSidebar"] span[data-baseweb="tag"] span[title] {
 
 /* ---- Info card used on About tab ---- */
 .info-card {
-    background: white;
-    border: 1px solid #e0e4e8;
-    border-left: 4px solid #0079c1;
-    border-radius: 8px;
-    padding: 1.25rem 1.5rem;
-    margin-bottom: 1rem;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    border-top: 2px solid #d8dce1;
+    padding: 0.85rem 0 0 0;
 }
 .info-card h4 {
-    margin: 0 0 0.5rem 0; font-size: 1rem; font-weight: 600; color: #0079c1;
+    margin: 0 0 0.4rem 0;
+    font-size: 0.85rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #333;
 }
 .info-card p, .info-card li {
-    font-size: 0.92rem; line-height: 1.55; color: #333;
+    font-size: 0.92rem; line-height: 1.55; color: #444;
 }
 
 /* ---- Footer ---- */
@@ -993,8 +993,10 @@ else:
 # =============================================================
 if active_tab == "About":
     # Hero section — plain text, not boxed: this is flowing prose, not a
-    # set of parallel/scannable items, so it doesn't need card chrome (the
-    # three feature cards below it are, and stay boxed).
+    # set of parallel/scannable items, so it doesn't need card chrome. The
+    # three feature items below use a plain top-divider style rather than
+    # boxed cards, since card chrome (shadow, rounded corners, accent bar)
+    # read to users as clickable buttons even though they aren't.
     st.subheader("About This Dashboard")
     st.markdown(
         """
@@ -1534,8 +1536,41 @@ elif active_tab == "Explore the Map":
                     location=[42.70, -71.155],
                     zoom_start=14,
                     control_scale=True,
-                    tiles="OpenStreetMap",
+                    tiles=None,
                 )
+
+                folium.TileLayer(
+                    tiles="OpenStreetMap",
+                    name="OpenStreetMap (Standard)",
+                    control=True,
+                    show=False,
+                ).add_to(m)
+
+                folium.TileLayer(
+                    tiles="https://services.arcgisonline.com/arcgis/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+                    attr="Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS community",
+                    name="Light Gray (Minimal)",
+                    control=True,
+                    show=False,
+                    max_native_zoom=16,
+                    max_zoom=20,
+                ).add_to(m)
+
+                folium.TileLayer(
+                    tiles="https://services.arcgisonline.com/arcgis/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+                    attr="Esri, HERE, Garmin, FAO, NOAA, USGS, © OpenStreetMap contributors, and the GIS community",
+                    name="Topographic",
+                    control=True,
+                    show=True,
+                ).add_to(m)
+
+                folium.TileLayer(
+                    tiles="https://services.arcgisonline.com/arcgis/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+                    attr="Esri, HERE, Garmin, FAO, NOAA, USGS, © OpenStreetMap contributors, and the GIS community",
+                    name="Esri Street Map",
+                    control=True,
+                    show=False,
+                ).add_to(m)
 
                 m.get_root().html.add_child(folium.Element(MAP_PADDING_CSS))
 
