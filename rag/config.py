@@ -24,6 +24,13 @@ BASE_DIR: Path = Path(__file__).parent.parent
 # charges/identifying columns dropped, incident_id/row_id added)
 CSV_PATH: Path = BASE_DIR / "checkpoint16_no_charges.csv"
 
+# Public copy of the same file — the "Code that ran" panel reads this so anyone
+# can run the code without access to the server.
+PUBLIC_CSV_URL: str = (
+    "https://raw.githubusercontent.com/pandeyrb/gatewayinitiative-lawrencepd-combined"
+    "/main/checkpoint16_no_charges.csv"
+)
+
 # ---------------------------------------------------------------------------
 # Vertex AI / Gemini models
 # ---------------------------------------------------------------------------
