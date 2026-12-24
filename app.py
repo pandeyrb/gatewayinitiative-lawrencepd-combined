@@ -7,6 +7,7 @@ import folium
 from folium.plugins import HeatMap, FastMarkerCluster
 from streamlit_folium import st_folium
 import os
+import base64
 import json
 import html
 import duckdb
@@ -404,6 +405,13 @@ def load_worship_data():
 def load_nonprofit_data():
     csv_path = os.path.join(SCRIPT_DIR, "nonprofits_geocoded.csv")
     return pd.read_csv(csv_path).dropna(subset=["latitude", "longitude"])
+
+
+# The legend is raw HTML, so the browser can't load the icon from a server path
+@st.cache_data
+def load_nonprofit_icon_data_uri():
+    with open(NONPROFIT_ICON_URL, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode("ascii")
 
 
 # Pre-load all GeoJSON boundary files (small files, ~64 KB each)
@@ -1707,7 +1715,7 @@ elif active_tab == "Explore the Map":
                             )
                         elif poi_type == "Non-Profits":
                             legend_lines.append(
-                                f'<img src="{NONPROFIT_ICON_URL}" width="16"> Non-Profits<br>'
+                                f'<img src="{load_nonprofit_icon_data_uri()}" width="16"> Non-Profits<br>'
                             )
                         else:
                             style = POI_STYLE_MAP.get(poi_type, {})
