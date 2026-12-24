@@ -8,6 +8,7 @@ from folium.plugins import HeatMap, FastMarkerCluster
 from streamlit_folium import st_folium
 import os
 import json
+import html
 import duckdb
 from datetime import date
 from dotenv import load_dotenv
@@ -15,7 +16,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from rag.config import CSV_PATH as RAG_CSV_PATH
-from rag.pandas_pipeline import ask_stream
+from rag.pandas_pipeline import ask_stream, describe_filters
 
 
 # =============================================================
@@ -727,61 +728,70 @@ def _ask_line(title: str, rows: list) -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
-def _ask_stat_metrics(label: str, counts: dict) -> None:
-    """Render a binary stat dict (e.g. serious/non-serious) as metric columns."""
-    if not counts:
-        return
-    st.markdown(f"**{label}**")
-    cols = st.columns(len(counts))
-    for col, (k, v) in zip(cols, counts.items()):
-        col.metric(str(k).replace("_", " ").title(), f"{v:,}")
-
-
 def _render_ask_data_summary(ctx: dict) -> None:
     """Render the structured context dict as Plotly charts and metrics."""
-
-    # Top stats row — 3 columns when date range is present, 2 otherwise
-    total_label = (
-        "Matching incidents"
-        if ctx.get("count_unit") == "incident"
-        else "Matching records"
-    )
-    if "date_range" in ctx:
-        c1, c2, c3 = st.columns(3)
-        c1.metric(total_label, f"{ctx['total']:,}")
-        c2.metric("From", ctx["date_range"][0])
-        c3.metric("To", ctx["date_range"][1])
-    else:
-        c1, _ = st.columns(2)
-        c1.metric(total_label, f"{ctx['total']:,}")
-
-    st.markdown("---")
-
     _ask_hbar("Top incident types", ctx.get("top_types", []))
     _ask_vbar("Incidents by year", ctx.get("by_year", []))
     _ask_hbar("By category", ctx.get("by_category", []))
     _ask_line("Monthly trend", ctx.get("monthly", []))
-    _ask_hbar("Top locations", ctx.get("top_locations", []))
+    _ask_hbar("Top streets", ctx.get("top_locations", []))
 
-    # Severity / arrest / warrant breakdowns
-    stat_keys = [
-        ("severity", "Severity"),
-        ("arrests", "Arrests"),
-        ("has_warrant", "Has warrant"),
-        ("is_misdemeanor", "Is misdemeanor"),
+
+def _render_ask_evidence(metadata: dict) -> None:
+    """One compact box under the answer: the count (the same number the code
+    prints first), the filters the AI chose, and the code that ran."""
+    rows = int(metadata.get("record_count", 0))
+    incidents = int(metadata.get("incident_count", rows))
+    if metadata.get("count_unit") == "incident":
+        count = f"{incidents:,} incident{'' if incidents == 1 else 's'}"
+        detail = f"{rows:,} log entries" if rows != incidents else ""
+    else:
+        count = f"{rows:,} log entr{'y' if rows == 1 else 'ies'}"
+        detail = f"across {incidents:,} incidents" if rows != incidents else ""
+
+    parts = [
+        '<div style="font-size:1.1rem"><strong>'
+        f"{count}</strong> · counted by code, not by the AI</div>"
     ]
-    for key, label in stat_keys:
-        if key in ctx:
-            _ask_stat_metrics(label, ctx[key])
+    if detail:
+        parts.append(f'<div style="font-size:0.85rem;color:#5f6b7a">{detail}</div>')
+    for sentence in metadata.get("flag_sentences", []):
+        parts.append(f'<div style="margin-top:0.3rem">{html.escape(sentence)}</div>')
+    parts.append(
+        '<div style="margin-top:0.4rem"><strong>Filters the AI chose:</strong> '
+        f"{html.escape(describe_filters(metadata.get('filters')))}</div>"
+    )
 
-    # Sample records table
-    if ctx.get("sample_records"):
-        st.markdown("**Sample records**")
-        st.dataframe(
-            pd.DataFrame(ctx["sample_records"]),
-            use_container_width=True,
-            hide_index=True,
-        )
+    with st.container(border=True):
+        st.markdown("".join(parts), unsafe_allow_html=True)
+        with st.expander("Code that ran", expanded=False):
+            st.caption(
+                "The exact pandas code behind the count. It reads the public copy "
+                "of the data and runs as-is with Python 3.9+ and pandas."
+            )
+            st.code(metadata.get("pandas_code", ""), language="python")
+
+
+def _render_ask_result(query: str, metadata: dict, answer=None, answer_stream=None):
+    """Draw one answer: the question, the answer (streamed when fresh), the
+    evidence box and the charts. Used for both fresh and cached answers."""
+    for w in metadata.get("filter_warnings", []):
+        st.warning(w)
+    st.markdown(f"**Q: {query}**")
+    if answer_stream is not None:
+        answer = st.write_stream(answer_stream)
+    else:
+        st.markdown(answer)
+
+    _render_ask_evidence(metadata)
+
+    ctx = metadata.get("data_summary") or {}
+    with st.expander("Charts", expanded=False):
+        if ctx and not ctx.get("empty"):
+            _render_ask_data_summary(ctx)
+        else:
+            st.info("No records matched the filters for this query.")
+    return answer
 
 
 ASK_SUGGESTED = [
@@ -792,9 +802,16 @@ ASK_SUGGESTED = [
     "How many separate incidents involved a warrant in 2023?",
     "Did incident counts change after 2020?",
     "Where do most drug violations happen?",
-    "How many medical welfare calls were there per year?",
+    "How many medical and welfare calls were there per year?",
     "What were the top 3 incident types in 2024?",
 ]
+
+
+
+def _ask_use_suggestion(question: str) -> None:
+    """Button callback: put a suggested question in the input. (A callback, because
+    the input widget is already drawn by the time the suggestions are.)"""
+    st.session_state["ask_query_input"] = question
 
 
 # =============================================================
@@ -1257,9 +1274,11 @@ elif active_tab == "Ask the Data":
     if "ask_last_result" not in st.session_state:
         st.session_state["ask_last_result"] = None
 
-    st.subheader("Ask AI Assistant")
+    st.subheader("Ask the Data")
     st.markdown(
-        "Ask plain-English questions about incidents, arrests, locations, or trends."
+        "Ask a question in plain English. The AI picks the filters, code counts the "
+        "matching records, and the AI writes the answer from those counts. The count "
+        "and the code appear under each answer."
     )
     # st.caption(
     #     "Answers are generated by Google Gemini, grounded in real Lawrence Police "
@@ -1267,12 +1286,8 @@ elif active_tab == "Ask the Data":
     #     "approximate — this tool is not a substitute for official records."
     # )
 
-    with st.expander("Suggested questions", expanded=True):
-        cols = st.columns(3)
-        for i, q in enumerate(ASK_SUGGESTED):
-            if cols[i % 3].button(q, use_container_width=True, key=f"ask_sug_{i}"):
-                st.session_state["ask_query_input"] = q
-                st.rerun()
+    # Filled in after the form, once we know whether a question is being asked
+    suggestions_slot = st.container()
 
     with st.form("ask_form", clear_on_submit=False):
         query = st.text_input(
@@ -1284,6 +1299,20 @@ elif active_tab == "Ask the Data":
         ask_btn = st.form_submit_button(
             "Ask →", type="primary", use_container_width=True
         )
+
+    # "Suggested questions" stays open only until the first question is asked
+    asked = (ask_btn and query.strip()) or st.session_state["ask_last_result"]
+    with suggestions_slot:
+        with st.expander("Suggested questions", expanded=not asked):
+            cols = st.columns(3)
+            for i, q in enumerate(ASK_SUGGESTED):
+                cols[i % 3].button(
+                    q,
+                    use_container_width=True,
+                    key=f"ask_sug_{i}",
+                    on_click=_ask_use_suggestion,
+                    args=(q,),
+                )
 
     if ask_btn and query.strip():
         with st.spinner("Searching records..."):
@@ -1297,59 +1326,24 @@ elif active_tab == "Ask the Data":
                 st.error(f"Something went wrong: {e}")
                 st.stop()
 
-        for w in metadata.get("filter_warnings", []):
-            st.warning(w)
-
-        st.markdown(f"**Q: {query.strip()}**")
-        answer = st.write_stream(answer_stream)
-        st.caption(f"Based on {metadata['record_count']:,} matching records.")
-
+        answer = _render_ask_result(
+            query.strip(), metadata, answer_stream=answer_stream
+        )
         st.session_state["ask_last_result"] = {
             "query": query.strip(),
             "answer": answer,
             "metadata": metadata,
         }
-
-    elif ask_btn and not query.strip():
-        st.warning("Please enter a question.")
-
-    cached = st.session_state.get("ask_last_result")
-    if cached:
-        if not ask_btn:
-            for w in cached["metadata"].get("filter_warnings", []):
-                st.warning(w)
-            st.markdown(f"**Q: {cached['query']}**")
-            st.markdown(cached["answer"])
-            st.caption(
-                f"Based on {cached['metadata']['record_count']:,} matching records."
+    else:
+        if ask_btn:
+            st.warning("Please enter a question.")
+        cached = st.session_state.get("ask_last_result")
+        if cached:
+            _render_ask_result(
+                cached["query"], cached["metadata"], answer=cached["answer"]
             )
-
-        metadata = cached["metadata"]
-        ctx = metadata.get("data_summary", {})
-        has_data = bool(ctx and not ctx.get("empty"))
-
-        with st.expander("📊 Data breakdown", expanded=has_data):
-            if has_data:
-                _render_ask_data_summary(ctx)
-            else:
-                st.info("No records matched the filters for this query.")
-
-        with st.expander("🔎 Filters applied", expanded=False):
-            filters = metadata.get("filters", {})
-            active = {k: v for k, v in filters.items() if v is not None}
-            if active:
-                st.json(active)
-            else:
-                st.write("No filters — full dataset searched.")
-
-        with st.expander("⚙️ Code that ran", expanded=False):
-            st.caption(
-                "Exact pandas code used to filter the data. Copy and run it yourself."
-            )
-            st.code(metadata.get("pandas_code", ""), language="python")
-
-    elif not cached:
-        st.info("Ask a question above to explore the data.")
+        else:
+            st.info("Ask a question above to explore the data.")
 
 # =============================================================
 # TAB 4 — SPATIAL INSIGHTS

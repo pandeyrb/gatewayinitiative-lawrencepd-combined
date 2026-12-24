@@ -5,7 +5,7 @@ No vector store or embeddings needed. Flow:
 
   1. Gemini parses the natural language query into structured JSON filters.
   2. Pandas applies those filters to the CSV (in-memory, milliseconds).
-  3. Aggregations (top types, counts by year, sample rows) are built into
+  3. Aggregations (top types, counts by year, top streets) are built into
      a compact context string that fits in Gemini's context window.
   4. Gemini synthesizes a plain-English answer grounded in that context.
 
@@ -22,6 +22,7 @@ CLI usage:
 """
 
 import argparse
+import inspect
 import json
 import logging
 import re
@@ -36,6 +37,7 @@ from dotenv import load_dotenv
 
 from rag.config import (
     CSV_PATH,
+    PUBLIC_CSV_URL,
     GEMINI_MODEL,
     GEMINI_FAST_MODEL,
     GEMINI_TEMPERATURE,
@@ -85,9 +87,13 @@ understand public police incident data.
 Rules:
 1. Answer ONLY from the DATA provided — no outside knowledge.
 2. Cite specific numbers for every claim.
-3. If data is empty: "The available records don't contain enough information to answer this."
+3. Only if the DATA says "No records matched", reply: "The available records don't contain enough information to answer this."
 4. Do not infer trends not directly shown in the data.
-5. Plain language — audience is residents, not law enforcement."""
+5. Plain language — audience is residents, not law enforcement.
+6. The TOTAL line counts the records matching the FILTERS line, which are the \
+filters chosen for this question. For "how many" questions, give that number exactly \
+as written. Never add up the TOP lists — they show only the largest items.
+7. Keep it short: one to three sentences, no bullet lists unless the question asks for a list."""
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +131,60 @@ def _get_models():
 
 
 # ---------------------------------------------------------------------------
+# Street-level locations — the only form of location shown or sent to Gemini
+# ---------------------------------------------------------------------------
+# Logged locations can include house numbers and apartment/floor details
+# (e.g. for medical calls). Everything downstream uses street_name() instead.
+# Its source is pasted verbatim into the "Code that ran" panel, so it must stay
+# self-contained (its own import, no module-level helpers).
+
+TOP_TYPES = 8  # top incident types shown/sent (and printed by "Code that ran")
+TOP_CATEGORIES = 6  # top categories shown/sent
+TOP_STREETS = 6  # top streets shown/sent for most questions
+TOP_STREETS_LOCATION = 8  # ... and for "where"/street questions (group_by == "location")
+
+
+def street_name(location):
+    """Street-level version of a logged location.
+
+    Drops house numbers (12, 12A, 12-14, 12.5, 12 1/2) and apartment, unit, floor,
+    suite and building details. Keeps street names and intersections, with the
+    streets sorted so "B St & A St" and "A St & B St" count together.
+    """
+    import re
+
+    text = re.sub(r"\([^)]*\)", " ", str(location).upper())  # (N), (METHUEN), (12)
+    text = re.split(r"\s*/\s+|\s+/\s*", text)[-1]  # "PLACE / address" -> "address"
+    streets = set()
+    for part in re.split(r"\s*&\s*|\s+AND\s+", text):
+        part = part.split(",")[0]  # town or unit after a comma
+        part = re.sub(r"#.*", "", part)  # unit numbers written with a hash
+        part = re.sub(
+            r"\b(APT|APARTMENT|UNIT|STE|SUITE|FL|FLR|FLOOR|RM|ROOM|BLDG|BLG|BUILDING)\b.*",
+            "",
+            part,
+        )
+        part = re.sub(r"\b\d+(ST|ND|RD|TH)\s+(FL|FLR|FLOOR)\b.*", "", part)  # "2ND FL"
+        words = re.sub(r"\bNULL\b|`", " ", part).strip(" ./,-").split()
+        # Drop leading house-number words (12, 12A, 12-14, 12.5, 1/2) but keep "4TH ST"
+        while (
+            len(words) > 1
+            and re.fullmatch(r"-|-?\d[\dA-Z./-]*", words[0])
+            and not re.fullmatch(r"\d+(ST|ND|RD|TH)", words[0])
+        ):
+            words.pop(0)
+        street = " ".join(words).strip(" ,.-")
+        if re.search(r"[A-Z]", street):  # a bare number is not a street name
+            streets.add(street.lower())
+    return " & ".join(sorted(streets))
+
+
+def _street_keyword(keyword: str) -> str:
+    """Normalise a location keyword the same way as the data (house number dropped)."""
+    return street_name(keyword) or str(keyword).lower().strip()
+
+
+# ---------------------------------------------------------------------------
 # Data loading — cached so the CSV is only read once per process
 # ---------------------------------------------------------------------------
 
@@ -158,6 +218,9 @@ def _load_data(csv_path: str) -> pd.DataFrame:
     ]:
         if col in df.columns:
             df[col] = df[col].str.lower().str.strip()
+
+    # Street-level location (mapped over unique values: ~55k strings, not every row)
+    df["Street"] = df["Location"].map({v: street_name(v) for v in df["Location"].unique()})
 
     # Boolean columns
     for col in ["has_warrant", "is_misdemeanor"]:
@@ -266,9 +329,8 @@ def _apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
         mask &= df["Type"].isin(types)
 
     if filters.get("location_keyword"):
-        kw = filters["location_keyword"].lower().strip()
-        loc_col = "Cleaned Location" if "cleaned location" in df.columns else "Location"
-        mask &= df[loc_col].str.contains(kw, na=False)
+        kw = _street_keyword(filters["location_keyword"])
+        mask &= df["Street"].str.contains(kw, regex=False)
 
     if filters.get("arrested") is True:
         mask &= df["Arrested"] == "yes"
@@ -361,6 +423,83 @@ def _grouped_count(df: pd.DataFrame, col: str, use_incidents: bool) -> pd.Series
     return df[col].value_counts()
 
 
+# Arrest / warrant / misdemeanor / severity — as plain sentences.
+# In this dataset the warrant and misdemeanor flags are recorded only on arrest
+# rows (non-arrest rows leave them blank), so both are counted among arrests.
+# The counts are taken *before* the AI's arrest/warrant/misdemeanor/severity
+# filters (which are applied last), so a warrant question reads
+# "X of N incidents involved an arrest; W of those X involved a warrant"
+# rather than the circular "all W of W".
+
+_FLAG_FILTERS = ("arrested", "has_warrant", "is_misdemeanor", "crime_severity")
+
+
+def _flag_counts(df: pd.DataFrame, use_incidents: bool) -> dict:
+    """Counts behind the arrest/warrant/misdemeanor/severity sentences, in the
+    same unit as the total (unique incidents, or log entries)."""
+
+    def count(rows: pd.DataFrame) -> int:
+        return int(rows["incident_id"].nunique()) if use_incidents else len(rows)
+
+    arrests = df[df["Arrested"] == "yes"]
+    n_arrests = count(arrests)
+    return {
+        "total": count(df),
+        "arrests": n_arrests,
+        "warrant": count(arrests[arrests["has_warrant"] == True]),
+        "warrant_unrecorded": n_arrests - count(arrests[arrests["has_warrant"].notna()]),
+        "misdemeanor": count(arrests[arrests["is_misdemeanor"] == True]),
+        "misdemeanor_unrecorded": n_arrests
+        - count(arrests[arrests["is_misdemeanor"].notna()]),
+        "serious": count(df[df["crime_severity"] == "serious"]),
+    }
+
+
+FLAG_TOPICS = ("arrest", "warrant", "misdemeanor", "severity")
+
+
+def _flag_topics(query: str, filters: dict) -> list:
+    """Which of arrest / warrant / misdemeanor / severity the question is about."""
+    q = query.lower()
+    topics = []
+    if filters.get("arrested") is not None or re.search(r"\barrest", q):
+        topics.append("arrest")
+    if filters.get("has_warrant") is not None or "warrant" in q:
+        topics.append("warrant")
+    if filters.get("is_misdemeanor") is not None or "misdemeanor" in q:
+        topics.append("misdemeanor")
+    if filters.get("crime_severity") or re.search(r"\bserious|\bseverity", q):
+        topics.append("severity")
+    return topics
+
+
+def flag_sentences(flags: dict, count_unit: str, topics=FLAG_TOPICS) -> list:
+    """e.g. "4 of 3,629 incidents involved an arrest; 2 of those 4 involved a warrant." """
+    noun = "incidents" if count_unit == "incident" else "log entries"
+    n, a = flags["total"], flags["arrests"]
+    out = []
+
+    def share(part: int, whole: int, of_those: bool = False) -> str:
+        if part == whole and whole > 0:
+            return f"all of those {whole:,}" if of_those else f"All {whole:,}"
+        return f"{part:,} of those {whole:,}" if of_those else f"{part:,} of {whole:,}"
+
+    if {"arrest", "warrant", "misdemeanor"} & set(topics):
+        verb = "involved an arrest" if count_unit == "incident" else "recorded an arrest"
+        sentence = f"{share(a, n)} {noun} {verb}"
+        if a:
+            for key, what in (("warrant", "a warrant"), ("misdemeanor", "a misdemeanor charge")):
+                if key in topics:
+                    clause = f"{share(flags[key], a, of_those=True)} involved {what}"
+                    if flags[f"{key}_unrecorded"]:
+                        clause += f" (not recorded for {flags[f'{key}_unrecorded']:,})"
+                    sentence += "; " + clause
+        out.append(sentence + ".")
+    if "severity" in topics:
+        out.append(f"{share(flags['serious'], n)} {noun} were classified as serious.")
+    return out
+
+
 def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
     """Build a structured context dict from filtered data.
 
@@ -374,8 +513,7 @@ def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
 
     Returns:
         Dict with keys: empty, total, count_unit, date_range, by_year, top_types,
-        by_category, severity, arrests, has_warrant, is_misdemeanor,
-        monthly, top_locations, sample_records.
+        by_category, monthly, top_locations. _setup() adds "flags".
     """
     if df.empty:
         return {"empty": True}
@@ -387,6 +525,7 @@ def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
         "empty": False,
         "count_unit": count_unit,
         "total": int(df["incident_id"].nunique()) if use_incidents else len(df),
+        "log_entries": len(df),
     }
 
     if df["Date"].notna().any():
@@ -415,22 +554,13 @@ def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
         ]
 
     if "Type" in df.columns:
-        ctx["top_types"] = list(_grouped_count(df, "Type", use_incidents).head(8).items())
+        ctx["top_types"] = list(_grouped_count(df, "Type", use_incidents).head(TOP_TYPES).items())
 
     if "category" in df.columns and df["category"].nunique() > 1:
-        ctx["by_category"] = list(_grouped_count(df, "category", use_incidents).head(6).items())
+        ctx["by_category"] = list(
+            _grouped_count(df, "category", use_incidents).head(TOP_CATEGORIES).items()
+        )
 
-    if "crime_severity" in df.columns:
-        ctx["severity"] = _grouped_count(df, "crime_severity", use_incidents).to_dict()
-
-    if "Arrested" in df.columns:
-        ctx["arrests"] = _grouped_count(df, "Arrested", use_incidents).to_dict()
-
-    if "has_warrant" in df.columns and df["has_warrant"].notna().any():
-        ctx["has_warrant"] = _grouped_count(df, "has_warrant", use_incidents).to_dict()
-
-    if "is_misdemeanor" in df.columns and df["is_misdemeanor"].notna().any():
-        ctx["is_misdemeanor"] = _grouped_count(df, "is_misdemeanor", use_incidents).to_dict()
 
     group_by = filters.get("group_by")
     if group_by == "month" and df["Date"].notna().any():
@@ -445,18 +575,11 @@ def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
         monthly["period"] = monthly["Date"].dt.to_period("M").astype(str)
         ctx["monthly"] = [(r["period"], int(r["count"])) for _, r in monthly.iterrows()]
 
-    loc_col = "Cleaned Location" if "Cleaned Location" in df.columns else None
-    if loc_col:
-        n = 8 if group_by == "location" else 6
-        ctx["top_locations"] = list(_grouped_count(df, loc_col, use_incidents).head(n).items())
-
-    # Sample records: 5 rows, core fields only.
-    sample_cols = ["Date", "Type", "Location", "Arrested", "category"]
-    sample_cols = [c for c in sample_cols if c in df.columns]
-    ctx["sample_records"] = [
-        {c: str(row[c]) for c in sample_cols if str(row[c]) not in ("", "nan")}
-        for _, row in df[sample_cols].head(5).iterrows()
-    ]
+    # Street level only — rows with no street name left after normalising are skipped
+    n = TOP_STREETS_LOCATION if group_by == "location" else TOP_STREETS
+    streets = df[df["Street"] != ""]
+    if not streets.empty:
+        ctx["top_locations"] = list(_grouped_count(streets, "Street", use_incidents).head(n).items())
 
     return ctx
 
@@ -473,6 +596,8 @@ def _context_to_string(ctx: dict) -> str:
 
     total_label = "INCIDENTS" if ctx.get("count_unit") == "incident" else "RECORDS"
     lines = [f"TOTAL {total_label}: {ctx['total']:,}"]
+    if ctx.get("count_unit") == "incident" and ctx.get("log_entries", ctx["total"]) != ctx["total"]:
+        lines[0] += f" (from {ctx['log_entries']:,} log entries; one incident can list several people)"
 
     if "date_range" in ctx:
         lines.append(f"DATES: {ctx['date_range'][0]} to {ctx['date_range'][1]}")
@@ -482,37 +607,22 @@ def _context_to_string(ctx: dict) -> str:
 
     if ctx.get("top_types"):
         lines.append(
-            "TYPES: "
+            f"TOP {len(ctx['top_types'])} TYPES (partial list): "
             + ", ".join(f"{str(t).upper()}={c:,}" for t, c in ctx["top_types"])
         )
 
     if ctx.get("by_category"):
         lines.append(
-            "CATEGORIES: "
+            f"TOP {len(ctx['by_category'])} CATEGORIES (partial list): "
             + ", ".join(
                 f"{str(cat).title()}={cnt:,}" for cat, cnt in ctx["by_category"]
             )
         )
 
-    if "severity" in ctx:
+    if ctx.get("flags"):
         lines.append(
-            "SEVERITY: " + ", ".join(f"{k}={v:,}" for k, v in ctx["severity"].items())
-        )
-
-    if "arrests" in ctx:
-        lines.append(
-            "ARRESTS: " + ", ".join(f"{k}={v:,}" for k, v in ctx["arrests"].items())
-        )
-
-    if "has_warrant" in ctx:
-        lines.append(
-            "WARRANT: " + ", ".join(f"{k}={v:,}" for k, v in ctx["has_warrant"].items())
-        )
-
-    if "is_misdemeanor" in ctx:
-        lines.append(
-            "MISDEMEANOR: "
-            + ", ".join(f"{k}={v:,}" for k, v in ctx["is_misdemeanor"].items())
+            "ARRESTS, WARRANTS, SEVERITY: "
+            + " ".join(flag_sentences(ctx["flags"], ctx.get("count_unit", "record")))
         )
 
     if ctx.get("monthly"):
@@ -520,19 +630,74 @@ def _context_to_string(ctx: dict) -> str:
 
     if ctx.get("top_locations"):
         lines.append(
-            "LOCATIONS: "
-            + ", ".join(f"{loc}={cnt:,}" for loc, cnt in ctx["top_locations"])
+            "TOP STREETS (street level, house numbers removed): "
+            + ", ".join(f"{loc.title()}={cnt:,}" for loc, cnt in ctx["top_locations"])
         )
 
-    if ctx.get("sample_records"):
-        if ctx.get("count_unit") == "incident":
-            lines.append("SAMPLE ROWS (individual arrest rows — the incident total above is deduplicated):")
-        else:
-            lines.append("SAMPLES:")
-        for record in ctx["sample_records"]:
-            lines.append("  " + " | ".join(f"{k}: {v}" for k, v in record.items()))
-
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Plain-English filter description
+# ---------------------------------------------------------------------------
+
+
+def _title_case(text: str) -> str:
+    """'medical and welfare assistance' -> 'Medical and Welfare Assistance'."""
+    return " ".join(
+        w if w in ("and", "of") else w[:1].upper() + w[1:] for w in str(text).split()
+    )
+
+
+def _years_text(years) -> str:
+    ys = sorted({int(y) for y in years})
+    if len(ys) == 1:
+        return f"Year: {ys[0]}"
+    if ys == list(range(ys[0], ys[-1] + 1)):
+        return f"Years: {ys[0]}–{ys[-1]}"
+    return "Years: " + ", ".join(str(y) for y in ys)
+
+
+def describe_filters(filters: dict) -> str:
+    """The filters the AI chose, in plain English, e.g.
+    'Year: 2024 · Category: Medical and Welfare Assistance'. Shown under each
+    answer and sent to Gemini, so both describe the total the same way."""
+    f = filters or {}
+    parts = []
+    if f.get("years"):
+        parts.append(_years_text(f["years"]))
+    if f.get("date_start") and f.get("date_end"):
+        parts.append(f"Dates: {f['date_start']} to {f['date_end']}")
+    elif f.get("date_start"):
+        parts.append(f"From: {f['date_start']}")
+    elif f.get("date_end"):
+        parts.append(f"Until: {f['date_end']}")
+    if f.get("categories"):
+        label = "Category" if len(f["categories"]) == 1 else "Categories"
+        parts.append(
+            f"{label}: " + ", ".join(_title_case(str(c).lower()) for c in f["categories"])
+        )
+    if f.get("incident_types"):
+        parts.append(
+            "Incident type: " + ", ".join(str(t).upper() for t in f["incident_types"])
+        )
+    if f.get("location_keyword"):
+        parts.append(f"Street: {_title_case(f['location_keyword'])}")
+    for key, label in [
+        ("arrested", "Arrest"),
+        ("has_warrant", "Warrant"),
+        ("is_misdemeanor", "Misdemeanor"),
+    ]:
+        if f.get(key) is True or f.get(key) is False:
+            parts.append(f"{label}: {'yes' if f[key] else 'no'}")
+    if f.get("crime_severity"):
+        parts.append(f"Severity: {str(f['crime_severity']).lower()}")
+    if f.get("group_by"):
+        group = {"location": "street", "type": "incident type"}.get(
+            f["group_by"], f["group_by"]
+        )
+        parts.append(f"Grouped by: {group}")
+    return " · ".join(parts) if parts else "None (all records, 2018–2024)"
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +706,8 @@ def _context_to_string(ctx: dict) -> str:
 
 # Per-query portion only — rules and persona live in _SYNTHESIS_SYSTEM.
 _SYNTHESIS_PROMPT = """\
-DATA ({record_count:,} matching records):
+DATA (every number below was counted by code):
+FILTERS: {filters}
 {context}
 
 Q: {question}
@@ -554,32 +720,48 @@ A:"""
 # ---------------------------------------------------------------------------
 
 
-def _generate_code(filters: dict, csv_path: str, group_by: Optional[str]) -> str:
+def _generate_code(
+    filters: dict, csv_path: str, group_by: Optional[str], topics=()
+) -> str:
     """Return a Python code string showing the exact pandas operations that ran.
 
-    The generated code mirrors _apply_filters() and _build_context() exactly —
-    it is derived from the parsed filters, not guessed by an LLM, so it is
-    always accurate.
+    The generated code mirrors _load_data(), _apply_filters() and _build_context()
+    exactly — it is derived from the parsed filters, not guessed by an LLM. It must
+    run unchanged on Python 3.9+: keep f-string expressions free of backslashes and
+    of the quote character that encloses the f-string.
 
     Args:
         filters: Parsed filter dict from _parse_query.
-        csv_path: Path to the CSV file (shown in the code as context).
-        group_by: The group_by field from filters (drives which aggregations
-                  are shown).
+        csv_path: Path to the CSV that was queried. When it is the default dataset,
+                  the code reads the public copy (PUBLIC_CSV_URL) instead.
+        group_by: The group_by field from filters.
+        topics: Arrest/warrant/misdemeanor/severity topics whose sentences the UI
+                shows (see _flag_topics); the code prints the same counts.
 
     Returns:
         A Python source string the user can read and run themselves.
     """
+    is_default = Path(csv_path).resolve() == Path(CSV_PATH).resolve()
+    source = PUBLIC_CSV_URL if is_default else str(csv_path)
+
     lines = [
         "import pandas as pd",
         "",
-        f'df = pd.read_csv("{csv_path}")',
+        "# Public copy of the dataset this tool uses (about 65 MB)" if is_default else "# Dataset",
+        f"df = pd.read_csv({source!r}, dtype=str, keep_default_na=False)",
         'df["Date"] = pd.to_datetime(df["Date"], errors="coerce")',
         'df["Year"] = pd.to_numeric(df["Year"], errors="coerce")',
         "",
-        "# Lowercase string columns for case-insensitive filtering",
+        "# Lowercase text columns for case-insensitive filtering",
         'for col in ["Type", "category", "crime_severity", "Arrested", "Location"]:',
         "    df[col] = df[col].str.lower().str.strip()",
+        'for col in ["has_warrant", "is_misdemeanor"]:',
+        '    df[col] = df[col].map({"True": True, "False": False})',
+        "",
+        "# Street level only: house numbers and apartment/unit/floor details removed",
+        *inspect.getsource(street_name).splitlines(),
+        "",
+        'df["Street"] = df["Location"].map(street_name)',
         "",
     ]
 
@@ -587,31 +769,30 @@ def _generate_code(filters: dict, csv_path: str, group_by: Optional[str]) -> str
 
     if filters.get("years"):
         years = [float(y) for y in filters["years"]]
-        filter_lines.append(f'df = df[df["Year"].isin({years})]')
+        filter_lines.append(f'df = df[df["Year"].isin({years!r})]')
 
     if filters.get("date_start"):
         filter_lines.append(
-            f'df = df[df["Date"] >= pd.to_datetime("{filters["date_start"]}")]'
+            f'df = df[df["Date"] >= pd.to_datetime({str(filters["date_start"])!r})]'
         )
     if filters.get("date_end"):
         filter_lines.append(
-            f'df = df[df["Date"] <= pd.to_datetime("{filters["date_end"]}")]'
+            f'df = df[df["Date"] <= pd.to_datetime({str(filters["date_end"])!r})]'
         )
 
     if filters.get("categories"):
         cats = [c.lower().strip() for c in filters["categories"]]
-        filter_lines.append(f'df = df[df["category"].isin({cats})]')
+        filter_lines.append(f'df = df[df["category"].isin({cats!r})]')
 
     if filters.get("incident_types"):
         types = [t.lower().strip() for t in filters["incident_types"]]
-        filter_lines.append(f'df = df[df["Type"].isin({types})]')
+        filter_lines.append(f'df = df[df["Type"].isin({types!r})]')
 
     if filters.get("location_keyword"):
-        kw = filters["location_keyword"].lower().strip()
-        filter_lines.append(
-            f'df = df[df["Cleaned Location"].str.contains("{kw}", na=False)]'
-        )
+        kw = _street_keyword(filters["location_keyword"])
+        filter_lines.append(f'df = df[df["Street"].str.contains({kw!r}, regex=False)]')
 
+    n_before_flag_filters = len(filter_lines)
     if filters.get("arrested") is True:
         filter_lines.append('df = df[df["Arrested"] == "yes"]')
     elif filters.get("arrested") is False:
@@ -629,7 +810,15 @@ def _generate_code(filters: dict, csv_path: str, group_by: Optional[str]) -> str
 
     if filters.get("crime_severity"):
         sev = filters["crime_severity"].lower().strip()
-        filter_lines.append(f'df = df[df["crime_severity"] == "{sev}"]')
+        filter_lines.append(f'df = df[df["crime_severity"] == {sev!r}]')
+
+    flag_frame = "df"
+    if topics and len(filter_lines) > n_before_flag_filters:
+        flag_frame = "base"
+        filter_lines.insert(
+            n_before_flag_filters,
+            "base = df  # rows before the arrest/warrant/misdemeanor/severity filters",
+        )
 
     if filter_lines:
         lines.append("# Filter")
@@ -638,65 +827,103 @@ def _generate_code(filters: dict, csv_path: str, group_by: Optional[str]) -> str
         lines.append("# No filters — using full dataset")
     lines.append("")
 
-    # Aggregations
     use_incidents = filters.get("count_unit") == "incident"
 
-    lines.append("# Aggregations")
-    if use_incidents:
-        lines.append('print(f"Total matching incidents: {df[\\"incident_id\\"].nunique():,}")')
-    else:
-        lines.append('print(f"Total matching records: {len(df):,}")')
+    # The first total printed is the count shown in the UI.
+    incidents_line = "print(f\"Matching incidents: {df['incident_id'].nunique():,}\")"
+    entries_line = 'print(f"Matching log entries: {len(df):,}")'
+    lines.append("# Totals (one incident can have several log entries, one per person arrested)")
+    lines.extend([incidents_line, entries_line] if use_incidents else [entries_line, incidents_line])
     lines.append("")
 
-    if group_by == "month":
+    def ranked(col: str, n: int) -> str:
         if use_incidents:
-            lines.append('monthly = df.set_index("Date").resample("ME")["incident_id"].nunique()')
-        else:
-            lines.append('monthly = df.set_index("Date").resample("ME").size()')
-        lines.append("print(monthly)")
-    elif group_by == "location":
-        if use_incidents:
-            lines.append(
-                'print(df.groupby("Cleaned Location")["incident_id"].nunique()'
-                '.sort_values(ascending=False).head(10))'
+            return (
+                f'print(df.groupby("{col}")["incident_id"].nunique()'
+                f".sort_values(ascending=False).head({n}))"
             )
-        else:
-            lines.append('print(df["Cleaned Location"].value_counts().head(10))')
+        return f'print(df["{col}"].value_counts().head({n}))'
+
+    lines.append("# Top incident types")
+    lines.append(ranked("Type", TOP_TYPES))
+    lines.append("")
+    lines.append("# By category")
+    lines.append(ranked("category", TOP_CATEGORIES))
+    lines.append("")
+    lines.append("# By year")
+    if use_incidents:
+        lines.append('print(df.groupby("Year")["incident_id"].nunique().sort_index())')
     else:
-        lines.append("# Top incident types")
+        lines.append('print(df.groupby("Year").size().sort_index())')
+    lines.append("")
+    if group_by == "month":
+        lines.append("# By month")
         if use_incidents:
-            lines.append(
-                'print(df.groupby("Type")["incident_id"].nunique()'
-                '.sort_values(ascending=False).head(12))'
-            )
+            lines.append('print(df.set_index("Date").resample("ME")["incident_id"].nunique())')
         else:
-            lines.append('print(df["Type"].value_counts().head(12))')
+            lines.append('print(df.set_index("Date").resample("ME").size())')
         lines.append("")
-        lines.append("# By category")
-        if use_incidents:
-            lines.append(
-                'print(df.groupby("category")["incident_id"].nunique()'
-                '.sort_values(ascending=False).head(8))'
-            )
-        else:
-            lines.append('print(df["category"].value_counts().head(8))')
+    lines.append("# Top streets")
+    n_streets = TOP_STREETS_LOCATION if group_by == "location" else TOP_STREETS
+    lines.extend(_street_count_lines(use_incidents, n_streets))
+
+    if topics:
         lines.append("")
-        lines.append("# By year (if multi-year result)")
-        if use_incidents:
-            lines.append('print(df.groupby("Year")["incident_id"].nunique().sort_index())')
-        else:
-            lines.append('print(df.groupby("Year").size().sort_index())')
-        lines.append("")
-        lines.append("# Top locations")
-        if use_incidents:
-            lines.append(
-                'print(df.groupby("Cleaned Location")["incident_id"].nunique()'
-                '.sort_values(ascending=False).head(8))'
-            )
-        else:
-            lines.append('print(df["Cleaned Location"].value_counts().head(8))')
+        lines.extend(_flag_count_lines(use_incidents, topics, flag_frame))
 
     return "\n".join(lines)
+
+
+def _flag_count_lines(use_incidents: bool, topics, frame: str = "df") -> list:
+    """Generated-code lines that print the counts behind flag_sentences(),
+    taken from `frame` (the rows before the flag filters, when there are any)."""
+    unit = "incidents" if use_incidents else "log entries"
+
+    def count(rows: str) -> str:
+        return f"{rows}['incident_id'].nunique()" if use_incidents else f"len({rows})"
+
+    lines = []
+    if frame != "df":
+        lines += [
+            "# The sentences count from the rows before the arrest/warrant/severity filters",
+            f'print(f"{unit.capitalize()} before those filters: {{{count(frame)}:,}}")',
+        ]
+    if {"arrest", "warrant", "misdemeanor"} & set(topics):
+        lines += [
+            "# Arrests (warrant and misdemeanor flags are recorded only for arrests)",
+            f'arrests = {frame}[{frame}["Arrested"] == "yes"]',
+            f'print(f"{unit.capitalize()} with an arrest: {{{count("arrests")}:,}}")',
+        ]
+        for key, col, what in (
+            ("warrant", "has_warrant", "a warrant"),
+            ("misdemeanor", "is_misdemeanor", "a misdemeanor charge"),
+        ):
+            if key in topics:
+                with_flag = count(f"arrests[arrests['{col}'] == True]")
+                unrecorded = f"{count('arrests')} - {count(f'arrests[arrests[{col!r}].notna()]')}"
+                lines += [
+                    f'print(f"  of those, with {what}: {{{with_flag}:,}}")',
+                    f'print(f"  of those, {key} not recorded: {{{unrecorded}:,}}")',
+                ]
+    if "severity" in topics:
+        serious_rows = f"{frame}[{frame}['crime_severity'] == 'serious']"
+        lines += [
+            "# Severity",
+            f'print(f"{unit.capitalize()} classified as serious: '
+            f"{{{count(serious_rows)}:,}}\")",
+        ]
+    return lines
+
+
+def _street_count_lines(use_incidents: bool, n: int) -> list:
+    """Generated-code lines that rank streets exactly as _build_context does."""
+    streets = 'df[df["Street"] != ""]'
+    if use_incidents:
+        return [
+            f'print({streets}.groupby("Street")["incident_id"].nunique()'
+            f".sort_values(ascending=False).head({n}))"
+        ]
+    return [f'print({streets}["Street"].value_counts().head({n}))']
 
 
 # ---------------------------------------------------------------------------
@@ -721,26 +948,49 @@ def _setup(
 
     df = _load_data(str(csv_path))
     filters = _parse_query(query, fast_model)
+    if filters.get("location_keyword"):
+        # Street level only, also in what the UI shows as the AI's chosen filter
+        filters["location_keyword"] = _street_keyword(filters["location_keyword"])
     logger.info("Parsed filters: %s", filters)
 
     filter_warnings = _validate_filters(filters)
 
     df_filtered = _apply_filters(df, filters)
     ctx = _build_context(df_filtered, filters, query)
+    if not ctx.get("empty"):
+        flag_base = (
+            _apply_filters(df, {**filters, **dict.fromkeys(_FLAG_FILTERS)})
+            if any(filters.get(k) is not None for k in _FLAG_FILTERS)
+            else df_filtered
+        )
+        ctx["flags"] = _flag_counts(flag_base, ctx["count_unit"] == "incident")
     context_str = _context_to_string(ctx)
 
     prompt = _SYNTHESIS_PROMPT.format(
-        record_count=len(df_filtered),
+        filters=describe_filters(filters),
         context=context_str,
         question=query,
     )
-    pandas_code = _generate_code(filters, str(csv_path), filters.get("group_by"))
+    topics = [] if ctx.get("empty") else _flag_topics(query, filters)
+    pandas_code = _generate_code(filters, str(csv_path), filters.get("group_by"), topics)
 
+    use_incidents = filters.get("count_unit") == "incident" and "incident_id" in df.columns
     metadata = {
-        "record_count": len(df_filtered),
+        "record_count": len(df_filtered),  # log entries (rows)
+        "incident_count": (
+            int(df_filtered["incident_id"].nunique())
+            if "incident_id" in df_filtered.columns
+            else len(df_filtered)
+        ),
+        "count_unit": "incident" if use_incidents else "record",
         "data_summary": ctx,
         "pandas_code": pandas_code,
         "filter_warnings": filter_warnings,
+        # Plain-sentence arrest/warrant/misdemeanor/severity counts — only when
+        # the question is about one of those
+        "flag_sentences": (
+            flag_sentences(ctx["flags"], ctx["count_unit"], topics) if topics else []
+        ),
     }
     if verbose_filters:
         metadata["filters"] = filters
