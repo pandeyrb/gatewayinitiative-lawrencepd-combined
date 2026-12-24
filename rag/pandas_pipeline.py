@@ -758,12 +758,23 @@ def _generate_code(
         'for col in ["has_warrant", "is_misdemeanor"]:',
         '    df[col] = df[col].map({"True": True, "False": False})',
         "",
+    ]
+
+    # street_name() goes just before "# Top streets", so the filters and totals
+    # come right after loading, unless the street filter needs it first. After the
+    # filters, df is a slice: .assign avoids pandas' SettingWithCopyWarning.
+    street_filter = bool(filters.get("location_keyword"))
+    street_block = [
         "# Street level only: house numbers and apartment/unit/floor details removed",
         *inspect.getsource(street_name).splitlines(),
         "",
-        'df["Street"] = df["Location"].map(street_name)',
+        'df["Street"] = df["Location"].map(street_name)'
+        if street_filter
+        else 'df = df.assign(Street=df["Location"].map(street_name))',
         "",
     ]
+    if street_filter:
+        lines.extend(street_block)
 
     filter_lines = []
 
@@ -863,6 +874,8 @@ def _generate_code(
         else:
             lines.append('print(df.set_index("Date").resample("ME").size())')
         lines.append("")
+    if not street_filter:
+        lines.extend(street_block)
     lines.append("# Top streets")
     n_streets = TOP_STREETS_LOCATION if group_by == "location" else TOP_STREETS
     lines.extend(_street_count_lines(use_incidents, n_streets))
