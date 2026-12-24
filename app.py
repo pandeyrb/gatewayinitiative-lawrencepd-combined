@@ -9,6 +9,8 @@ from streamlit_folium import st_folium
 import os
 import json
 import html
+import csv
+import io
 import duckdb
 from datetime import date
 from dotenv import load_dotenv
@@ -16,7 +18,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from rag.config import CSV_PATH as RAG_CSV_PATH
-from rag.pandas_pipeline import ask_stream, describe_filters
+from rag.pandas_pipeline import (
+    CATEGORY_NOTES,
+    _title_case,
+    ask_stream,
+    category_note,
+    describe_filters,
+)
 
 
 # =============================================================
@@ -629,122 +637,329 @@ def build_choropleth_df(geojson_data, value_key="Estimate"):
     )
 
 
-# --- "Ask the Data" tab helpers (ported from the RAG app) ---
+# --- "Ask the Data" tab helpers ---
 
-_CHART_COLOR = "#2563eb"  # consistent blue across all charts
+# One series per chart, so one colour: the app's blue (theme primaryColor).
+# Values and labels use the text colours, never the bar colour.
+_CHART_COLOR = "#0079c1"
+_CHART_FILL = "rgba(0,121,193,0.10)"  # area wash under the monthly line
+_CHART_SURFACE = "#f7f9fb"  # theme backgroundColor: ring around the line's end dot
+_TEXT = "#1a1a2e"  # theme textColor
+_TEXT_MUTED = "#5f6b7a"
+_GRID = "rgba(26,26,46,0.08)"  # hairline, recessive
+_PLOTLY_CONFIG = {"displayModeBar": False}
+_BAR_PX = 22  # bar thickness: thin marks, the rest of each row is air
+
+_STREETS_NOTE = (
+    "Counts show where police logged activity, including patrols, building checks "
+    "and traffic stops. They are not a measure of crime on that street."
+)
+_TYPES_NOTE = (
+    "Labels are the department's own incident codes, with the category the "
+    "dataset gives each one."
+)
 
 
-def _ask_layout(title: str, height: int) -> dict:
-    """Shared Plotly layout — transparent background, minimal chrome."""
+def _ask_layout(height: int, **margin) -> dict:
+    """Shared Plotly layout: transparent background, no chrome, theme text colour."""
     return dict(
-        title=dict(text=title, font=dict(size=14), x=0, xanchor="left"),
         height=height,
-        margin=dict(l=0, r=10, t=40, b=0),
+        margin={**dict(l=0, r=10, t=8, b=0), **margin},
         xaxis_title=None,
         yaxis_title=None,
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
         showlegend=False,
+        font=dict(color=_TEXT, size=12),
         hoverlabel=dict(bgcolor="white", font_size=12),
     )
 
 
-def _ask_hbar(title: str, rows: list) -> None:
-    """Horizontal bar — best for text labels (categories, types, locations)."""
-    if not rows:
-        return
-    df = pd.DataFrame(rows, columns=["Label", "Count"])
-    df["Label"] = df["Label"].astype(str).str.title()
-    df = df.sort_values("Count", ascending=True)  # largest bar at top
+def _share(n: int, total: int) -> str:
+    if not total:
+        return ""
+    if 0 < n / total < 0.005:
+        return "<1%"
+    return f"{n / total:.0%}"
 
-    height = max(240, len(df) * 36)
+
+def _ask_hbar(labels: list, counts: list, unit: str, total: int, two_line: bool = False):
+    """Ranked horizontal bars, largest at the top, the count at each bar's tip."""
+    row = 46 if two_line else 36
+    labels, counts = labels[::-1], counts[::-1]  # Plotly draws bottom-up
     fig = go.Figure(
         go.Bar(
-            x=df["Count"],
-            y=df["Label"],
+            x=counts,
+            y=labels,
             orientation="h",
-            marker_color=_CHART_COLOR,
-            text=df["Count"].apply(lambda n: f"{n:,}"),
+            marker=dict(color=_CHART_COLOR, cornerradius=4),
+            text=[f"{c:,}" for c in counts],
             textposition="outside",
-            hovertemplate="<b>%{y}</b><br>%{x:,} incidents<extra></extra>",
+            textfont=dict(color=_TEXT, size=12),
+            cliponaxis=False,
+            customdata=[_share(c, total) for c in counts],
+            hovertemplate=(
+                f"<b>%{{y}}</b><br>%{{x:,}} {unit} (%{{customdata}} of all matching)"
+                "<extra></extra>"
+            ),
         )
     )
-    fig.update_xaxes(showgrid=False, showticklabels=False, zeroline=False)
-    fig.update_yaxes(showgrid=False, tickfont=dict(size=12))
-    # Extra right margin so count labels don't get clipped
-    layout = _ask_layout(title, height)
-    layout["margin"]["r"] = 60
-    fig.update_layout(**layout)
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_xaxes(visible=False, range=[0, max(counts) * 1.15])
+    fig.update_yaxes(showgrid=False, ticks="", automargin=True)
+    fig.update_layout(**_ask_layout(len(labels) * row + 8), bargap=1 - _BAR_PX / row)
+    st.plotly_chart(fig, use_container_width=True, config=_PLOTLY_CONFIG)
 
 
-def _ask_vbar(title: str, rows: list) -> None:
-    """Vertical bar — best for year comparisons."""
-    if not rows:
-        return
-    df = pd.DataFrame(rows, columns=["Label", "Count"])
-    df["Label"] = df["Label"].astype(str)
-
-    fig = px.bar(
-        df,
-        x="Label",
-        y="Count",
-        color_discrete_sequence=[_CHART_COLOR],
-        text="Count",
+def _ask_columns(labels: list, counts: list, unit: str, approx_width_px: int):
+    """Columns for years, each labelled on its cap (so no y-axis is needed)."""
+    band = approx_width_px / max(len(labels), 1)
+    bargap = min(0.85, max(0.3, 1 - 24 / band))
+    fig = go.Figure(
+        go.Bar(
+            x=[str(x) for x in labels],
+            y=counts,
+            marker=dict(color=_CHART_COLOR, cornerradius=4),
+            text=[f"{c:,}" for c in counts],
+            textposition="outside",
+            textfont=dict(color=_TEXT, size=12),
+            cliponaxis=False,
+            hovertemplate=f"<b>%{{x}}</b><br>%{{y:,}} {unit}<extra></extra>",
+        )
     )
-    fig.update_traces(
-        texttemplate="%{text:,}",
-        textposition="outside",
-        hovertemplate="<b>%{x}</b><br>%{y:,} incidents<extra></extra>",
-    )
-    fig.update_xaxes(showgrid=False)
-    fig.update_yaxes(
-        showgrid=True, gridcolor="rgba(128,128,128,0.15)", showticklabels=False
-    )
-    fig.update_layout(**_ask_layout(title, 280))
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_xaxes(showgrid=False, ticks="", type="category")
+    fig.update_yaxes(visible=False, range=[0, max(counts) * 1.18])
+    fig.update_layout(**_ask_layout(260, t=16), bargap=bargap)
+    st.plotly_chart(fig, use_container_width=True, config=_PLOTLY_CONFIG)
 
 
-def _ask_line(title: str, rows: list) -> None:
-    """Area line chart — best for monthly time series."""
-    if not rows:
-        return
-    df = pd.DataFrame(rows, columns=["Period", "Count"])
-
+def _ask_line(periods: list, counts: list, unit: str):
+    """Monthly line with a light wash, the latest value labelled at its end."""
+    x = pd.to_datetime(pd.Series(periods)).tolist()
     fig = go.Figure(
         go.Scatter(
-            x=df["Period"],
-            y=df["Count"],
+            x=x,
+            y=counts,
             mode="lines",
-            fill="tozeroy",
             line=dict(color=_CHART_COLOR, width=2),
-            fillcolor="rgba(37,99,235,0.15)",
-            hovertemplate="<b>%{x}</b><br>%{y:,} incidents<extra></extra>",
+            fill="tozeroy",
+            fillcolor=_CHART_FILL,
+            hovertemplate=f"<b>%{{x|%b %Y}}</b><br>%{{y:,}} {unit}<extra></extra>",
         )
     )
-    fig.update_xaxes(showgrid=False)
-    fig.update_yaxes(showgrid=True, gridcolor="rgba(128,128,128,0.15)")
-    fig.update_layout(**_ask_layout(title, 260))
-    st.plotly_chart(fig, use_container_width=True)
+    fig.add_trace(
+        go.Scatter(
+            x=[x[-1]],
+            y=[counts[-1]],
+            mode="markers+text",
+            marker=dict(size=8, color=_CHART_COLOR, line=dict(color=_CHART_SURFACE, width=2)),
+            text=[f"{counts[-1]:,}"],
+            textposition="middle right",
+            textfont=dict(color=_TEXT, size=12),
+            cliponaxis=False,
+            hoverinfo="skip",
+        )
+    )
+    fig.update_xaxes(showgrid=False, ticks="", tickformat="%b %Y")
+    fig.update_yaxes(
+        showgrid=True, gridcolor=_GRID, gridwidth=1, zeroline=False,
+        tickformat=",", rangemode="tozero",
+    )
+    fig.update_layout(**_ask_layout(260, r=60), hovermode="x")
+    st.plotly_chart(fig, use_container_width=True, config=_PLOTLY_CONFIG)
 
 
-def _render_ask_data_summary(ctx: dict) -> None:
-    """Render the structured context dict as Plotly charts and metrics."""
-    _ask_hbar("Top incident types", ctx.get("top_types", []))
-    _ask_vbar("Incidents by year", ctx.get("by_year", []))
-    _ask_hbar("By category", ctx.get("by_category", []))
-    _ask_line("Monthly trend", ctx.get("monthly", []))
-    _ask_hbar("Top streets", ctx.get("top_locations", []))
+def _ask_charts(metadata: dict) -> list:
+    """The breakdowns worth drawing for this answer. A chart with one bar is
+    left out: the count in the box already says it."""
+    ctx = metadata.get("data_summary") or {}
+    if not ctx or ctx.get("empty"):
+        return []
+    unit = "incidents" if ctx.get("count_unit") == "incident" else "log entries"
+    filters = {**(metadata.get("filters") or {}), "group_by": None}
+    scope = describe_filters(filters)
+    if scope.startswith("None"):
+        scope = "All records, 2018–2024"
+    subtitle = f"{scope} · counted as {unit}"
+    type_categories = ctx.get("type_categories", {})
+
+    charts = []
+
+    def add(key, title, kind, rows, labels, csv_labels=None, note=None):
+        if len(rows) >= 2:
+            charts.append(dict(
+                key=key, title=title, kind=kind, subtitle=subtitle, note=note,
+                labels=labels, counts=[int(n) for _, n in rows],
+                csv_labels=[str(lab) for lab in (csv_labels or labels)],
+            ))
+
+    years = ctx.get("by_year", [])
+    add("year", f"{unit.capitalize()} by year", "columns", years, [y for y, _ in years])
+    months = ctx.get("monthly", [])
+    add("month", f"{unit.capitalize()} by month", "line", months, [m for m, _ in months])
+
+    # Incident types: the department's code, with the category the data gives it
+    # (on a second line, or once in the note when they all share one category)
+    types = ctx.get("top_types", [])
+    codes = [str(t).upper() for t, _ in types]
+    raw_cats = [str(type_categories.get(t, "")).lower() for t, _ in types]
+    type_cats = [_title_case(c) for c in raw_cats]
+    # Categories whose name hides what they hold (e.g. alarms filed under fire)
+    type_notes = " ".join(category_note(c) for c in dict.fromkeys(raw_cats) if c in CATEGORY_NOTES)
+    if len(set(type_cats)) > 1:
+        add(
+            "type", "Top incident types", "hbar_types", types,
+            [
+                f"{code}<br><span style='font-size:11px;color:{_TEXT_MUTED}'>"
+                f"{html.escape(cat)}</span>"
+                for code, cat in zip(codes, type_cats)
+            ],
+            csv_labels=codes, note=f"{_TYPES_NOTE} {type_notes}".strip(),
+        )
+    else:
+        single = (
+            "Labels are the department's own incident codes. All of them are in "
+            f'the category "{type_cats[0]}".' if type_cats and type_cats[0] else ""
+        )
+        add(
+            "type", "Top incident types", "hbar", types, codes,
+            note=f"{single} {type_notes}".strip() or None,
+        )
+
+    cats = ctx.get("by_category", [])
+    cat_notes = " ".join(category_note(c) for c, _ in cats if str(c).lower() in CATEGORY_NOTES)
+    add(
+        "category", "Top categories", "hbar", cats, [_title_case(c) for c, _ in cats],
+        note=cat_notes or None,
+    )
+    streets = ctx.get("top_locations", [])
+    add(
+        "location", "Top streets", "hbar", streets,
+        [str(s).title() for s, _ in streets], note=_STREETS_NOTE,
+    )
+    return charts
+
+
+def _draw_ask_chart(chart: dict, metadata: dict, approx_width_px: int) -> None:
+    ctx = metadata.get("data_summary") or {}
+    unit = "incidents" if ctx.get("count_unit") == "incident" else "log entries"
+    st.markdown(
+        f'<div style="font-weight:600">{html.escape(chart["title"])}</div>'
+        f'<div style="font-size:0.85rem;color:{_TEXT_MUTED}">'
+        f'{html.escape(chart["subtitle"])}</div>',
+        unsafe_allow_html=True,
+    )
+    if chart["kind"] == "columns":
+        _ask_columns(chart["labels"], chart["counts"], unit, approx_width_px)
+    elif chart["kind"] == "line":
+        _ask_line(chart["labels"], chart["counts"], unit)
+    else:
+        _ask_hbar(
+            chart["labels"], chart["counts"], unit, int(ctx.get("total", 0)),
+            two_line=chart["kind"] == "hbar_types",
+        )
+    if chart.get("note"):
+        st.caption(chart["note"])
+
+
+def _ask_counts_csv(query: str, metadata: dict, charts: list) -> str:
+    """Counts only (no records, no addresses): the steps and every breakdown."""
+    ctx = metadata.get("data_summary") or {}
+    unit = "incidents" if ctx.get("count_unit") == "incident" else "log entries"
+    buf = io.StringIO()
+    out = csv.writer(buf)
+    out.writerow(["table", "label", "count", "unit"])
+    out.writerow(["question", query, "", ""])
+    for step in (metadata.get("count_steps") or {}).get("steps", []):
+        out.writerow(["how it was counted", step["label"], step["count"], step["unit"]])
+    for chart in charts:
+        for label, n in zip(chart["csv_labels"], chart["counts"]):
+            out.writerow([chart["title"], label, n, unit])
+    return buf.getvalue()
+
+
+def _render_ask_charts(query: str, metadata: dict) -> None:
+    """The chart that answers the question first (from the AI's group_by), then
+    the other breakdowns, collapsed, then a download of all the counts."""
+    charts = _ask_charts(metadata)
+    if not charts:
+        if (metadata.get("data_summary") or {}).get("empty"):
+            st.info("No records matched the filters for this question.")
+        return
+    group_by = (metadata.get("filters") or {}).get("group_by")
+    lead = next((c for c in charts if c["key"] == group_by), None)
+    rest = [c for c in charts if c is not lead]
+    if lead:
+        left, _ = st.columns([2, 1])
+        with left:
+            _draw_ask_chart(lead, metadata, approx_width_px=820)
+    if rest:
+        with st.expander("More breakdowns" if lead else "Breakdowns", expanded=False):
+            cols = st.columns(2, gap="large")
+            for i, chart in enumerate(rest):
+                with cols[i % 2]:
+                    _draw_ask_chart(chart, metadata, approx_width_px=600)
+    st.download_button(
+        "Download these counts (CSV)",
+        data=_ask_counts_csv(query, metadata, charts),
+        file_name="ask-the-data-counts.csv",
+        mime="text/csv",
+        on_click="ignore",
+        type="tertiary",
+        icon=":material/download:",
+    )
+
+
+def _steps_html(count_steps: dict) -> str:
+    """'How it was counted': the count after each filter, the filters the AI
+    chose marked, ending on the total the box shows."""
+    steps = count_steps.get("steps", [])
+    if not steps:
+        return ""
+    n_filters = sum(1 for s in steps if s.get("is_filter"))
+    if n_filters == 0:
+        who = "The AI chose no filters."
+    elif n_filters == 1:
+        who = "Step 2 is the filter the AI chose."
+    else:
+        who = f"Steps 2–{n_filters + 1} are the filters the AI chose."
+    cells = []
+    for i, step in enumerate(steps, 1):
+        bold = "font-weight:600;" if i == len(steps) else ""
+        cells += [
+            f'<div style="color:{_TEXT_MUTED}">{i}.</div>',
+            f'<div style="{bold}">{html.escape(step["label"])}</div>',
+            f'<div style="text-align:right;font-variant-numeric:tabular-nums;{bold}">'
+            f'{step["count"]:,} {html.escape(step["unit"])}</div>',
+        ]
+    split = count_steps.get("split_by")
+    return (
+        '<div style="margin-top:0.6rem"><strong>How it was counted</strong> '
+        f'<span style="font-size:0.85rem;color:{_TEXT_MUTED}">· {who} '
+        "Not what you meant? Rephrase the question.</span></div>"
+        '<div style="display:grid;grid-template-columns:auto auto auto;'
+        'justify-content:start;column-gap:1.25rem;row-gap:0.05rem;margin-top:0.2rem">'
+        + "".join(cells)
+        + "</div>"
+        + (
+            f'<div style="font-size:0.9rem;color:{_TEXT_MUTED}">Then split by {split}.</div>'
+            if split
+            else ""
+        )
+    )
 
 
 def _render_ask_evidence(metadata: dict) -> None:
     """One compact box under the answer: the count (the same number the code
-    prints first), the filters the AI chose, and the code that ran."""
+    prints first), how it was counted step by step, and ways to check it."""
     rows = int(metadata.get("record_count", 0))
     incidents = int(metadata.get("incident_count", rows))
     if metadata.get("count_unit") == "incident":
         count = f"{incidents:,} incident{'' if incidents == 1 else 's'}"
-        detail = f"{rows:,} log entries" if rows != incidents else ""
+        detail = (
+            f"{rows:,} log entries: one incident can have several, one per person arrested"
+            if rows != incidents
+            else ""
+        )
     else:
         count = f"{rows:,} log entr{'y' if rows == 1 else 'ies'}"
         detail = f"across {incidents:,} incidents" if rows != incidents else ""
@@ -754,22 +969,28 @@ def _render_ask_evidence(metadata: dict) -> None:
         f"{count}</strong> · counted by code, not by the AI</div>"
     ]
     if detail:
-        parts.append(f'<div style="font-size:0.85rem;color:#5f6b7a">{detail}</div>')
+        parts.append(f'<div style="font-size:0.85rem;color:{_TEXT_MUTED}">{detail}</div>')
     for sentence in metadata.get("flag_sentences", []):
         parts.append(f'<div style="margin-top:0.3rem">{html.escape(sentence)}</div>')
-    parts.append(
-        '<div style="margin-top:0.4rem"><strong>Filters the AI chose:</strong> '
-        f"{html.escape(describe_filters(metadata.get('filters')))}</div>"
-    )
+    parts.append(_steps_html(metadata.get("count_steps") or {}))
 
     with st.container(border=True):
         st.markdown("".join(parts), unsafe_allow_html=True)
-        with st.expander("Code that ran", expanded=False):
-            st.caption(
-                "The exact pandas code behind the count. It reads the public copy "
-                "of the data and runs as-is with Python 3.9+ and pandas."
-            )
-            st.code(metadata.get("pandas_code", ""), language="python")
+        with st.expander("Check it yourself", expanded=False):
+            excel_tab, python_tab = st.tabs(["In Excel", "In Python"])
+            with excel_tab:
+                st.markdown(
+                    "\n".join(
+                        f"{i}. {s}"
+                        for i, s in enumerate(metadata.get("spreadsheet_steps", []), 1)
+                    )
+                )
+            with python_tab:
+                st.caption(
+                    "The exact pandas code behind the count. It reads the public copy "
+                    "of the data and runs as-is with Python 3.9+ and pandas."
+                )
+                st.code(metadata.get("pandas_code", ""), language="python")
 
 
 def _render_ask_result(query: str, metadata: dict, answer=None, answer_stream=None):
@@ -784,13 +1005,7 @@ def _render_ask_result(query: str, metadata: dict, answer=None, answer_stream=No
         st.markdown(answer)
 
     _render_ask_evidence(metadata)
-
-    ctx = metadata.get("data_summary") or {}
-    with st.expander("Charts", expanded=False):
-        if ctx and not ctx.get("empty"):
-            _render_ask_data_summary(ctx)
-        else:
-            st.info("No records matched the filters for this query.")
+    _render_ask_charts(query, metadata)
     return answer
 
 
@@ -807,11 +1022,21 @@ ASK_SUGGESTED = [
 ]
 
 
-
 def _ask_use_suggestion(question: str) -> None:
-    """Button callback: put a suggested question in the input. (A callback, because
-    the input widget is already drawn by the time the suggestions are.)"""
+    """Suggestion callback: put the question in the input and ask it. (A callback,
+    because the input widget is already drawn by the time the buttons are.)"""
     st.session_state["ask_query_input"] = question
+    st.session_state["ask_run_suggestion"] = True
+
+
+def _render_ask_suggestions(label: str) -> None:
+    st.markdown(
+        f'<div style="font-size:0.9rem;color:{_TEXT_MUTED};margin-top:0.5rem">{label}</div>',
+        unsafe_allow_html=True,
+    )
+    with st.container(horizontal=True, gap="small", key="ask_chips"):
+        for i, q in enumerate(ASK_SUGGESTED):
+            st.button(q, key=f"ask_sug_{i}", on_click=_ask_use_suggestion, args=(q,))
 
 
 # =============================================================
@@ -1277,44 +1502,41 @@ elif active_tab == "Ask the Data":
     st.subheader("Ask the Data")
     st.markdown(
         "Ask a question in plain English. The AI picks the filters, code counts the "
-        "matching records, and the AI writes the answer from those counts. The count "
-        "and the code appear under each answer."
+        "matching records, and the AI writes the answer from those counts. Each answer "
+        "shows the count and every step used to get it."
     )
     # st.caption(
     #     "Answers are generated by Google Gemini, grounded in real Lawrence Police "
     #     "Department public records from 2018–2024. Responses may be incomplete or "
     #     "approximate — this tool is not a substitute for official records."
     # )
+    st.markdown(
+        """
+<style>
+.st-key-ask_chips button { border-radius: 999px; min-height: 0; padding: 0.2rem 0.85rem; }
+.st-key-ask_chips button p { font-size: 0.9rem; }
+</style>
+""",
+        unsafe_allow_html=True,
+    )
 
-    # Filled in after the form, once we know whether a question is being asked
-    suggestions_slot = st.container()
-
-    with st.form("ask_form", clear_on_submit=False):
-        query = st.text_input(
+    with st.form("ask_form", clear_on_submit=False, border=False):
+        q_col, btn_col = st.columns([6, 1], vertical_alignment="bottom")
+        query = q_col.text_input(
             "Your question",
             placeholder="e.g. What were the most common incidents in 2023?",
             label_visibility="collapsed",
             key="ask_query_input",
         )
-        ask_btn = st.form_submit_button(
+        ask_btn = btn_col.form_submit_button(
             "Ask →", type="primary", use_container_width=True
         )
 
-    # "Suggested questions" stays open only until the first question is asked
-    asked = (ask_btn and query.strip()) or st.session_state["ask_last_result"]
-    with suggestions_slot:
-        with st.expander("Suggested questions", expanded=not asked):
-            cols = st.columns(3)
-            for i, q in enumerate(ASK_SUGGESTED):
-                cols[i % 3].button(
-                    q,
-                    use_container_width=True,
-                    key=f"ask_sug_{i}",
-                    on_click=_ask_use_suggestion,
-                    args=(q,),
-                )
+    # A suggestion button fills the input and asks straight away
+    run_suggestion = st.session_state.pop("ask_run_suggestion", False)
+    asking = bool((ask_btn or run_suggestion) and query.strip())
 
-    if ask_btn and query.strip():
+    if asking:
         with st.spinner("Searching records..."):
             try:
                 metadata, answer_stream = ask_stream(
@@ -1342,8 +1564,12 @@ elif active_tab == "Ask the Data":
             _render_ask_result(
                 cached["query"], cached["metadata"], answer=cached["answer"]
             )
-        else:
-            st.info("Ask a question above to explore the data.")
+
+    # Suggestions sit under the box until the first answer, then below the answer
+    if asking or st.session_state.get("ask_last_result"):
+        _render_ask_suggestions("Try another question:")
+    else:
+        _render_ask_suggestions("Try one of these:")
 
 # =============================================================
 # TAB 4 — SPATIAL INSIGHTS
