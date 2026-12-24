@@ -93,7 +93,10 @@ Rules:
 6. The TOTAL line counts the records matching the FILTERS line, which are the \
 filters chosen for this question. For "how many" questions, give that number exactly \
 as written. Never add up the TOP lists — they show only the largest items.
-7. Keep it short: one to three sentences, no bullet lists unless the question asks for a list."""
+7. Keep it short: one to three sentences, no bullet lists unless the question asks for a list.
+8. The category "Fire and Arson Incidents" also holds alarm calls (codes such as \
+ALARM/BURG). Whenever you mention that category, call it "fire and alarm calls" and never \
+describe its records as fires."""
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +299,124 @@ def _parse_query(query: str, model) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _date_text(value) -> str:
+    """'2022-06-30' -> 'Jun 30, 2022'."""
+    d = pd.to_datetime(value)
+    return f"{d:%b} {d.day}, {d.year}"
+
+
+def _join(items, word: str = "or") -> str:
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + f" {word} " + items[-1]
+
+
+def _years_list(years) -> str:
+    """[2018, ..., 2024] -> '2018–2024'; [2019, 2021] -> '2019 and 2021'."""
+    ys = sorted({int(y) for y in years})
+    if len(ys) > 2 and ys == list(range(ys[0], ys[-1] + 1)):
+        return f"{ys[0]}–{ys[-1]}"
+    return _join([str(y) for y in ys], "and")
+
+
+# Categories whose name hides what they hold. Each incident type belongs to one
+# category in the data, and most entries in "Fire and Arson Incidents" are alarm
+# codes (ALARM/BURG alone is 14,102 of its 20,208 entries). The step list, the
+# charts and Gemini (rule 8 of _SYNTHESIS_SYSTEM) all say so.
+CATEGORY_NOTES = {
+    "fire and arson incidents": "includes alarm calls, such as ALARM/BURG",
+}
+
+
+def category_note(category) -> str:
+    """'"Fire and Arson Incidents" includes alarm calls, such as ALARM/BURG.' or ''."""
+    key = str(category).lower().strip()
+    return f'"{_title_case(key)}" {CATEGORY_NOTES[key]}.' if key in CATEGORY_NOTES else ""
+
+
+def _filter_steps(df: pd.DataFrame, filters: dict, location_column: str = "Street") -> list:
+    """Each filter as (plain-English label, boolean mask over df), in the order
+    _apply_filters and the generated code apply them. The UI's "How it was
+    counted" steps come from here, so they cannot drift from the real filters.
+
+    location_column="Location" searches whole addresses, as a spreadsheet's
+    Contains filter does (used for the Excel steps).
+    """
+    f = filters or {}
+    steps = []
+
+    if f.get("years"):
+        steps.append(
+            (f"Only {_years_list(f['years'])}", df["Year"].isin([float(y) for y in f["years"]]))
+        )
+
+    start, end = f.get("date_start"), f.get("date_end")
+    if start or end:
+        mask = pd.Series(True, index=df.index)
+        if start:
+            mask &= df["Date"] >= pd.to_datetime(start)
+        if end:
+            mask &= df["Date"] <= pd.to_datetime(end)
+        if start and end:
+            label = f"Only dates from {_date_text(start)} to {_date_text(end)}"
+        elif start:
+            label = f"Only dates from {_date_text(start)} on"
+        else:
+            label = f"Only dates up to {_date_text(end)}"
+        steps.append((label, mask))
+
+    if f.get("categories"):
+        cats = [c.lower().strip() for c in f["categories"]]
+        noun = "category" if len(cats) == 1 else "categories"
+        names = _join([f'"{_title_case(c)}"' for c in cats])
+        label = f"Only the {noun} {names}"
+        if len(cats) == 1 and cats[0] in CATEGORY_NOTES:
+            label += f" ({CATEGORY_NOTES[cats[0]]})"
+        elif any(c in CATEGORY_NOTES for c in cats):
+            label += " (" + " ".join(category_note(c) for c in cats if c in CATEGORY_NOTES)[:-1] + ")"
+        steps.append((label, df["category"].isin(cats)))
+
+    if f.get("incident_types"):
+        types = [t.lower().strip() for t in f["incident_types"]]
+        noun = "incident type" if len(types) == 1 else "incident types"
+        codes = _join([t.upper() for t in types])
+        steps.append((f"Only the {noun} {codes}", df["Type"].isin(types)))
+
+    if f.get("location_keyword"):
+        kw = _street_keyword(f["location_keyword"])
+        what = "street names" if location_column == "Street" else "addresses"
+        steps.append(
+            (
+                f'Only {what} containing "{_title_case(kw)}"',
+                df[location_column].str.contains(kw, regex=False),
+            )
+        )
+
+    if f.get("arrested") is True:
+        steps.append(("Only entries where someone was arrested", df["Arrested"] == "yes"))
+    elif f.get("arrested") is False:
+        steps.append(("Only entries with no arrest", df["Arrested"] == "no"))
+
+    if f.get("has_warrant") is True:
+        steps.append(("Only entries with a warrant", df["has_warrant"] == True))
+    elif f.get("has_warrant") is False:
+        steps.append(("Only entries recorded as no warrant", df["has_warrant"] == False))
+
+    if f.get("is_misdemeanor") is True:
+        steps.append(("Only entries with a misdemeanor charge", df["is_misdemeanor"] == True))
+    elif f.get("is_misdemeanor") is False:
+        steps.append(
+            ("Only entries recorded as not a misdemeanor", df["is_misdemeanor"] == False)
+        )
+
+    if f.get("crime_severity"):
+        sev = f["crime_severity"].lower().strip()
+        steps.append((f'Only crimes classified "{sev.title()}"', df["crime_severity"] == sev))
+
+    return steps
+
+
 def _apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
     """Apply structured filters to the incident DataFrame.
 
@@ -310,47 +431,140 @@ def _apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
         Filtered DataFrame. May be empty if no records match.
     """
     mask = pd.Series(True, index=df.index)
-
-    if filters.get("years"):
-        mask &= df["Year"].isin([float(y) for y in filters["years"]])
-
-    if filters.get("date_start"):
-        mask &= df["Date"] >= pd.to_datetime(filters["date_start"])
-
-    if filters.get("date_end"):
-        mask &= df["Date"] <= pd.to_datetime(filters["date_end"])
-
-    if filters.get("categories"):
-        cats = [c.lower().strip() for c in filters["categories"]]
-        mask &= df["category"].isin(cats)
-
-    if filters.get("incident_types"):
-        types = [t.lower().strip() for t in filters["incident_types"]]
-        mask &= df["Type"].isin(types)
-
-    if filters.get("location_keyword"):
-        kw = _street_keyword(filters["location_keyword"])
-        mask &= df["Street"].str.contains(kw, regex=False)
-
-    if filters.get("arrested") is True:
-        mask &= df["Arrested"] == "yes"
-    elif filters.get("arrested") is False:
-        mask &= df["Arrested"] == "no"
-
-    if filters.get("has_warrant") is True:
-        mask &= df["has_warrant"] == True
-    elif filters.get("has_warrant") is False:
-        mask &= df["has_warrant"] == False
-
-    if filters.get("is_misdemeanor") is True:
-        mask &= df["is_misdemeanor"] == True
-    elif filters.get("is_misdemeanor") is False:
-        mask &= df["is_misdemeanor"] == False
-
-    if filters.get("crime_severity"):
-        mask &= df["crime_severity"] == filters["crime_severity"].lower().strip()
-
+    for _, step_mask in _filter_steps(df, filters):
+        mask &= step_mask
     return df[mask].copy()
+
+
+_SPLIT_LABELS = {
+    "year": "year",
+    "month": "month",
+    "location": "street",
+    "category": "category",
+    "type": "incident type",
+}
+
+
+def count_steps(df: pd.DataFrame, filters: dict, count_unit: str) -> dict:
+    """The count, one filter at a time, for the "How it was counted" list.
+
+    Returns {"steps": [{"label", "count", "unit", "is_filter"}], "split_by": str|None}.
+    The last step's count is the total the UI shows and the code prints first.
+    """
+    years = df["Year"].dropna()
+    span = f", {int(years.min())}–{int(years.max())}" if not years.empty else ""
+    steps = [
+        {"label": f"All police log entries{span}", "count": len(df), "unit": "entries",
+         "is_filter": False}
+    ]
+    mask = pd.Series(True, index=df.index)
+    for label, step_mask in _filter_steps(df, filters):
+        mask &= step_mask
+        steps.append(
+            {"label": label, "count": int(mask.sum()), "unit": "entries", "is_filter": True}
+        )
+    if count_unit == "incident":
+        steps.append(
+            {
+                "label": "Each incident counted once",
+                "count": int(df.loc[mask, "incident_id"].nunique()),
+                "unit": "incidents",
+                "is_filter": False,
+            }
+        )
+    return {"steps": steps, "split_by": _SPLIT_LABELS.get((filters or {}).get("group_by"))}
+
+
+def spreadsheet_steps(df: pd.DataFrame, filters: dict, count_unit: str) -> list:
+    """Numbered instructions for checking the count in Excel, with the numbers
+    Excel should show. Markdown strings."""
+    f = filters or {}
+    steps = [
+        f"Right-click [this link]({PUBLIC_CSV_URL}), choose **Save Link As**, and open "
+        f"the file in Excel. It has {len(df):,} rows (65 MB).",
+        "Click any cell in row 1, then choose **Data → Filter**.",
+    ]
+    if f.get("years"):
+        steps.append(f"In the **Year** column's filter, tick only {_years_list(f['years'])}.")
+    start, end = f.get("date_start"), f.get("date_end")
+    if start and end:
+        steps.append(
+            f"In the **Date** column, choose **Date Filters → Between** and enter "
+            f"{_date_text(start)} and {_date_text(end)}."
+        )
+    elif start:
+        steps.append(
+            f"In the **Date** column, choose **Date Filters → After or Equal To** and "
+            f"enter {_date_text(start)}."
+        )
+    elif end:
+        steps.append(
+            f"In the **Date** column, choose **Date Filters → Before or Equal To** and "
+            f"enter {_date_text(end)}."
+        )
+    if f.get("categories"):
+        names = _join([f'"{_title_case(c.lower().strip())}"' for c in f["categories"]], "and")
+        steps.append(f"In the **category** column, tick only {names}.")
+    if f.get("incident_types"):
+        codes = _join([t.upper().strip() for t in f["incident_types"]], "and")
+        steps.append(f"In the **Type** column, tick only {codes}.")
+    if f.get("location_keyword"):
+        kw = _street_keyword(f["location_keyword"])
+        steps.append(
+            f"In the **Location** column, choose **Text Filters → Contains** and type "
+            f"**{kw.upper()}**."
+        )
+    for key, column in (
+        ("arrested", "Arrested"),
+        ("has_warrant", "has_warrant"),
+        ("is_misdemeanor", "is_misdemeanor"),
+    ):
+        if f.get(key) is True or f.get(key) is False:
+            if key == "arrested":
+                value = "Yes" if f[key] else "No"
+            else:
+                value = "TRUE" if f[key] else "FALSE"
+            steps.append(f"In the **{column}** column, tick only **{value}**.")
+    if f.get("crime_severity"):
+        steps.append(
+            f"In the **crime_severity** column, tick only "
+            f"**{f['crime_severity'].lower().strip().title()}**."
+        )
+
+    # What Excel should show. Excel's Contains filter searches whole addresses,
+    # so with a street filter its numbers can differ a little from the app's.
+    mask = pd.Series(True, index=df.index)
+    for _, step_mask in _filter_steps(df, f, location_column="Location"):
+        mask &= step_mask
+    entries = int(mask.sum())
+    incidents = int(df.loc[mask, "incident_id"].nunique())
+    steps.append(
+        f"The status bar at the bottom left should read **{entries:,} of {len(df):,} "
+        "records found**. Each record is one log entry."
+    )
+    if count_unit == "incident":
+        steps.append(
+            "To count incidents, click the **incident_id** column's letter, copy, paste "
+            "into a new sheet, and choose **Data → Remove Duplicates**. Excel should say "
+            f"**{incidents:,} unique values** remain."
+        )
+    if f.get("location_keyword"):
+        app_mask = pd.Series(True, index=df.index)
+        for _, step_mask in _filter_steps(df, f):
+            app_mask &= step_mask
+        app_n = (
+            int(df.loc[app_mask, "incident_id"].nunique())
+            if count_unit == "incident"
+            else int(app_mask.sum())
+        )
+        excel_n = incidents if count_unit == "incident" else entries
+        if app_n != excel_n:
+            unit = "incidents" if count_unit == "incident" else "entries"
+            steps.append(
+                f"Excel searches whole addresses, so it finds {excel_n:,} {unit} where "
+                f"the app, which matches street names only, finds {app_n:,}."
+            )
+    return steps
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +768,13 @@ def _build_context(df: pd.DataFrame, filters: dict, query: str) -> dict:
         ]
 
     if "Type" in df.columns:
-        ctx["top_types"] = list(_grouped_count(df, "Type", use_incidents).head(TOP_TYPES).items())
+        top_types = _grouped_count(df, "Type", use_incidents).head(TOP_TYPES)
+        ctx["top_types"] = list(top_types.items())
+        # Every incident type code belongs to exactly one category in the data;
+        # the charts show it next to the code, so no code meanings are guessed.
+        ctx["type_categories"] = (
+            df[df["Type"].isin(top_types.index)].groupby("Type")["category"].first().to_dict()
+        )
 
     if "category" in df.columns and df["category"].nunique() > 1:
         ctx["by_category"] = list(
@@ -988,6 +1208,7 @@ def _setup(
     pandas_code = _generate_code(filters, str(csv_path), filters.get("group_by"), topics)
 
     use_incidents = filters.get("count_unit") == "incident" and "incident_id" in df.columns
+    count_unit = "incident" if use_incidents else "record"
     metadata = {
         "record_count": len(df_filtered),  # log entries (rows)
         "incident_count": (
@@ -995,7 +1216,11 @@ def _setup(
             if "incident_id" in df_filtered.columns
             else len(df_filtered)
         ),
-        "count_unit": "incident" if use_incidents else "record",
+        "count_unit": count_unit,
+        # "How it was counted": the count after each filter, and Excel steps that
+        # reproduce it
+        "count_steps": count_steps(df, filters, count_unit),
+        "spreadsheet_steps": spreadsheet_steps(df, filters, count_unit),
         "data_summary": ctx,
         "pandas_code": pandas_code,
         "filter_warnings": filter_warnings,
