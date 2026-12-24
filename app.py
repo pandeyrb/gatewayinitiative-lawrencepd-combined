@@ -363,7 +363,7 @@ def load_lawrence_boundary():
 
 @st.cache_data
 def load_data():
-    file_path = os.path.join(SCRIPT_DIR, "checkpoint15_misdemeanor_warrant.csv")
+    file_path = os.path.join(SCRIPT_DIR, "checkpoint16_no_charges.csv")
     df = pd.read_csv(file_path)
     data = df[["latitude", "longitude", "category", "crime_severity", "Date"]].dropna()
     # Ensure lat/lon are numeric (once, at load time — eliminates per-row lambda checks later)
